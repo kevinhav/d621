@@ -369,6 +369,7 @@ test_preds |>
             pct_below_0 = mean(Predicted < 0) * 100,
             .groups = "drop") |>
   kable(digits = 1)
+
 ```
 
 Between 2.5% and 4.5% of the linear model predictions fall below zero, while none of the Poisson or quasi-Poisson predictions do. Because of this, the linear models are removed from consideration for the final model, including Model 2, which had the lowest test error overall (RMSE of 0.946). Its edge over the best Poisson models (0.952) is small, and not large enough to justify a model that predicts impossible values. The final selection is therefore made among the 4 Poisson-family models.
