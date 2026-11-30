@@ -40,8 +40,8 @@ local_path <- "processed_data/soccer_model_features.csv"
 # GitHub fallback
 github_url <- paste0(
   "https://raw.githubusercontent.com/",
-  "kevinhav/d621/main/final/processed_data/",
-  "soccer_team_match_2017_18.csv"
+  "kevinhav/d621/modeling/final/processed_data/",
+  "soccer_model_features.csv"
 )
 
 model_data <- read_csv(
@@ -50,7 +50,7 @@ model_data <- read_csv(
 )
 ```
 
-The predictor `passes_per_shot` is removed due to high correlation with `shots_per_100_passes`.
+The predictor `passes_per_shot` is removed due to high collinearity with `shots_per_100_passes`.
 
 ```{r}
 # Select features for modeling
