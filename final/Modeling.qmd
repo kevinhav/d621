@@ -1,14 +1,25 @@
 ---
 title: "Soccer Goal-Scoring Models"
+author:
+  - name: Kevin Havis
+  - name: Michael Drake
+  - name: Rebecca Bronsteain
+  - name: Aaliyah John-Henry
+date: today
 format:
-  html:
+  pdf:
     toc: true
     number-sections: true
-    code-fold: false
+    fig-width: 7
+    fig-height: 4.5
+    fig-pos: "H"
 execute:
-  echo: true
+  echo: false
   warning: false
   message: false
+editor: 
+  markdown: 
+    wrap: 72
 ---
 
 ```{r setup, message=FALSE, warning=FALSE}
@@ -20,6 +31,7 @@ library(knitr)
 library(caret)
 ```
 
+# Load and Select Data for Modeling
 
 ```{r}
 # Load the cleaned team-match dataset
@@ -38,12 +50,30 @@ model_data <- read_csv(
 )
 ```
 
+The predictor `passes_per_shot` is removed due to high correlation with `shots_per_100_passes`.
+
 ```{r}
 # Select features for modeling
 model_data_slice <- model_data |>
   dplyr::select(-(match_date:opponent_name), -passes_per_shot) |>
   mutate(home = as.factor(home))
 ```
+
+# Missing Values
+
+Only 2 of the 3652 observations have missing values, both in the `shot_accuracy_pct` predictor. These occur for team-match combinations where no shots were attempted, so accuracy is undefined (zero shots means dividing by zero). Filling in 0% would wrongly suggest the team shot and missed everything. Because the 2 observations make up a small share of the data, they are removed from the dataset.
+
+```{r miss-values}
+
+colSums(is.na(model_data_slice))
+
+model_data_slice = model_data_slice |>
+  filter(if_all(everything(), ~ !is.na(.x)))
+
+colSums(is.na(model_data_slice))
+```
+
+# Data Stratification
 
 ```{r}
 # Split data into test and training sets
@@ -59,6 +89,8 @@ test  <- model_data_slice |> filter(!match_id %in% train_ids)
 nrow(train) / n_distinct(train$match_id)
 nrow(test) / n_distinct(test$match_id)
 ```
+
+# Data Transformations
 
 ```{r}
 # Shift data and check for Box Cox transformations
@@ -121,6 +153,10 @@ train_pp |>
   theme_minimal(base_size = 9.6)
 ```
 
+# Build Models
+
+## Linear Regression
+
 ```{r}
 # Model 1: Linear Regression w/ Opponent
 lm_1 = lm(goals ~ . - log_goals_plus_one, train_pp)
@@ -140,3 +176,203 @@ lm_4 = lm(log_goals_plus_one ~ . - goals - opponent_shots - opponent_passes
           - opponent_pass_accuracy_pct, train_pp)
 summary(lm_4)
 ```
+
+## Poisson Regression
+
+```{r}
+# Model 5: Poisson Regression w/ Opponent
+pois_1 = glm(goals ~ . - log_goals_plus_one, family = poisson, train_pp)
+summary(pois_1)
+
+sum(residuals(pois_1,type="pearson")^2 / pois_1$df.residual)
+
+# Model 6: Poisson Regression w/o Opponent
+pois_2 = glm(goals ~ . - log_goals_plus_one - opponent_shots - opponent_passes
+          - opponent_pass_accuracy_pct, family = poisson, train_pp)
+summary(pois_2)
+
+sum(residuals(pois_2,type="pearson")^2 / pois_2$df.residual)
+
+# Model 7: Quasi-Poisson Regression w/ Opponent
+qpois_1 = glm(goals ~ . - log_goals_plus_one, family = quasipoisson, train_pp)
+summary(qpois_1)
+
+# Model 8: Quasi-Poisson Regression w/o Opponent
+qpois_2 = glm(goals ~ . - log_goals_plus_one - opponent_shots - opponent_passes
+          - opponent_pass_accuracy_pct, family = quasipoisson, train_pp)
+summary(qpois_2)
+```
+
+# Model Metrics
+
+Model #5 that uses Poisson Regression with opponent statistics performed the best on the train set, having the lowest MSE and RMSE, and the highest R^2.
+
+```{r train-metrics}
+
+get_metrics = function(model, data, model_name, set_name) {
+
+  actual = data$goals
+
+  if (inherits(model, "glm")) {
+    pred = predict(model, newdata = data, type = "response")
+  } else if (all.vars(formula(model))[1] == "log_goals_plus_one") {
+    pred = exp(predict(model, newdata = data)) - 1
+  } else {
+    pred = predict(model, newdata = data)
+  }
+
+  sse = sum((actual - pred)^2)
+  sst = sum((actual - mean(actual))^2)
+
+  f_stat = NA_real_
+  if (set_name == "Train" && !inherits(model, "glm")) {
+    f_stat = unname(summary(model)$fstatistic["value"])
+  }
+
+    metrics = data.frame(
+    Model  = model_name,
+    Set    = set_name,
+    MSE    = mean((actual - pred)^2),
+    RMSE   = sqrt(mean((actual - pred)^2)),
+    R2     = 1 - sse / sst,
+    F_stat = f_stat
+  )
+
+  predictions = data.frame(
+    Model     = model_name,
+    Set       = set_name,
+    Row       = seq_along(actual),
+    Actual    = actual,
+    Predicted = as.numeric(pred)
+  )
+
+  list(metrics = metrics, predictions = predictions)
+}
+
+train_metrics = list(
+  get_metrics(lm_1, train_pp, "Model 1: Linear w/ Opponent", "Train"),
+  get_metrics(lm_2, train_pp, "Model 2: Linear w/o Opponent", "Train"),
+  get_metrics(lm_3, train_pp, "Model 3: Linear w/ Opponent (Log Goals)", "Train"),
+  get_metrics(lm_4, train_pp, "Model 4: Linear w/o Opponent (Log Goals)", "Train"),
+  get_metrics(pois_1, train_pp, "Model 5: Poisson w/ Opponent", "Train"),
+  get_metrics(pois_2, train_pp, "Model 6: Poisson w/o Opponent", "Train"),
+  get_metrics(qpois_1, train_pp, "Model 7: Quasi-Poisson w/ Opponent", "Train"),
+  get_metrics(qpois_2, train_pp, "Model 8: Quasi-Poisson w/o Opponent", "Train")
+)
+
+train_results = do.call(rbind, lapply(train_metrics, `[[`, "metrics"))
+train_preds   = do.call(rbind, lapply(train_metrics, `[[`, "predictions"))
+
+train_results |>
+  arrange(RMSE) |>
+  kable(digits = 3, row.names = FALSE)
+```
+
+Model #2 that uses Ordinary Least Squares (OLS) regression without opponent statistics performed the best on the test set, having the lowest MSE and RMSE, and the highest R^2.
+
+```{r test-metrics}
+
+test_metrics = list(
+  get_metrics(lm_1, test_pp, "Model 1: Linear w/ Opponent", "Test"),
+  get_metrics(lm_2, test_pp, "Model 2: Linear w/o Opponent", "Test"),
+  get_metrics(lm_3, test_pp, "Model 3: Linear w/ Opponent (Log Goals)", "Test"),
+  get_metrics(lm_4, test_pp, "Model 4: Linear w/o Opponent (Log Goals)", "Test"),
+  get_metrics(pois_1, test_pp, "Model 5: Poisson w/ Opponent", "Test"),
+  get_metrics(pois_2, test_pp, "Model 6: Poisson w/o Opponent", "Test"),
+  get_metrics(qpois_1, test_pp, "Model 7: Quasi-Poisson w/ Opponent", "Test"),
+  get_metrics(qpois_2, test_pp, "Model 8: Quasi-Poisson w/o Opponent", "Test")
+)
+
+test_results = do.call(rbind, lapply(test_metrics, `[[`, "metrics"))
+test_preds   = do.call(rbind, lapply(test_metrics, `[[`, "predictions"))
+
+test_results |>
+  arrange(RMSE) |>
+  kable(digits = 3, row.names = FALSE)
+```
+
+# Diagnostic Plots
+
+```{r diag-plots1}
+#| fig-cap: "Diagnostic Plots for Linear Model #1"
+
+par(mfrow = c(2, 2))
+plot(lm_1)
+```
+
+```{r diag-plots2}
+#| fig-cap: "Diagnostic Plots for Linear Model #2"
+
+par(mfrow = c(2, 2))
+plot(lm_2)
+```
+
+```{r diag-plots3}
+#| fig-cap: "Diagnostic Plots for Linear Model #3"
+
+par(mfrow = c(2, 2))
+plot(lm_3)
+```
+
+```{r diag-plots4}
+#| fig-cap: "Diagnostic Plots for Linear Model #4"
+
+par(mfrow = c(2, 2))
+plot(lm_4)
+```
+
+```{r diag-plots5}
+#| fig-cap: "Diagnostic Plots for Poisson Model #1"
+
+par(mfrow = c(2, 2))
+plot(pois_1)
+```
+
+```{r diag-plots6}
+#| fig-cap: "Diagnostic Plots for Poisson Model #2"
+
+par(mfrow = c(2, 2))
+plot(pois_2)
+```
+
+```{r diag-plots7}
+#| fig-cap: "Diagnostic Plots for Quasi-Poisson Model #1"
+
+par(mfrow = c(2, 2))
+plot(qpois_1)
+```
+
+```{r diag-plots8}
+#| fig-cap: "Diagnostic Plots for Quasi-Poisson Model #2"
+
+par(mfrow = c(2, 2))
+plot(qpois_2)
+```
+
+```{r pred-distributions}
+#| fig-cap: "Distribution of Predicted Goals in Test Set"
+
+test_preds |>
+  ggplot(aes(x = Predicted)) +
+  geom_density(bins = 20, fill = "#3a86d4", colour = "white") +
+  facet_wrap(~ Model, scales = "free", ncol = 2) +
+  labs(x = NULL, y = "Count")
+```
+
+The distributions above show that the 4 linear models have nearly normal distributions, whereas the 4 Poisson models are right skewed, which is closer to the shape of actual goal totals. The 4 linear models also produce negative predictions, which is not possible for a goal count. Below is the number of negative predictions for each model on the test set. This is an important check, because a model that predicts less than zero goals is not describing the data correctly.
+
+```{r}
+test_preds |>
+  group_by(Model) |>
+  summarise(n_below_zero = sum(Predicted < 0),
+            n_total = n(),
+            pct_below_0 = mean(Predicted < 0) * 100,
+            .groups = "drop") |>
+  kable(digits = 1)
+```
+
+Between 2.5% and 4.5% of the linear model predictions fall below zero, while none of the Poisson or quasi-Poisson predictions do. Because of this, the linear models are removed from consideration for the final model, including Model 2, which had the lowest test error overall (RMSE of 0.946). Its edge over the best Poisson models (0.952) is small, and not large enough to justify a model that predicts impossible values. The final selection is therefore made among the 4 Poisson-family models.
+
+# Final Model Selection
+
+Among the Poisson-family models, Model 6 (standard Poisson regression without the opponent's statistics) had the lowest test error, with an RMSE of 0.952 compared with 0.962 for the version that included opponent statistics. Leaving out the opponent variables did not cost any accuracy on new data, and it gives a simpler model. The quasi-Poisson version (Model 8) made identical predictions, because it estimates the same coefficients. The only difference is that it rescales the standard errors using the dispersion estimate. Here, that estimate is about 0.69, below the value of 1 that Poisson assumes, which means goal totals vary slightly less than a Poisson model expects. Quasi-Poisson responds by shrinking the standard errors, which would make several variables look more significant. Since the standard Poisson standard errors are larger, they give the more cautious reading, so Model 6 is selected.
