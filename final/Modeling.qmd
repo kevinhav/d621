@@ -29,22 +29,25 @@ library(tidyr)
 library(ggplot2)
 library(knitr)
 library(caret)
+library(sandwich)
+library(lmtest)
+library(rsample)
 ```
 
 # Load and Select Data for Modeling
 
 ```{r}
 # Load the cleaned team-match dataset
-local_path <- "processed_data/soccer_model_features.csv"
+local_path = "processed_data/soccer_model_features.csv"
 
 # GitHub fallback
-github_url <- paste0(
+github_url = paste0(
   "https://raw.githubusercontent.com/",
   "kevinhav/d621/modeling/final/processed_data/",
   "soccer_model_features.csv"
 )
 
-model_data <- read_csv(
+model_data = read_csv(
   if (file.exists(local_path)) local_path else github_url,
   show_col_types = FALSE
 )
@@ -54,7 +57,7 @@ The predictor `passes_per_shot` is removed due to high collinearity with `shots_
 
 ```{r}
 # Select features for modeling
-model_data_slice <- model_data |>
+model_data_slice = model_data |>
   dplyr::select(-(match_date:opponent_name), -passes_per_shot) |>
   mutate(home = as.factor(home))
 ```
@@ -79,11 +82,11 @@ colSums(is.na(model_data_slice))
 # Split data into test and training sets
 set.seed(7284)
 
-match_ids  <- unique(model_data_slice$match_id)
-train_ids  <- sample(match_ids, size = 0.8 * length(match_ids))
+match_ids  = unique(model_data_slice$match_id)
+train_ids  = sample(match_ids, size = 0.8 * length(match_ids))
 
-train <- model_data_slice |> filter(match_id %in% train_ids)
-test  <- model_data_slice |> filter(!match_id %in% train_ids)
+train = model_data_slice |> filter(match_id %in% train_ids)
+test  = model_data_slice |> filter(!match_id %in% train_ids)
 
 # Check that both test and train have both teams from each match
 nrow(train) / n_distinct(train$match_id)
@@ -94,12 +97,12 @@ nrow(test) / n_distinct(test$match_id)
 
 ```{r}
 # Shift data and check for Box Cox transformations
-num_data_train <- train |>
+num_data_train = train |>
   dplyr::select(where(is.numeric), -goals, -match_id)
 
 # Shift data that has values at or below 0.
-shift_amt <- sapply(num_data_train, \(x) {
-  m <- min(x, na.rm = TRUE)
+shift_amt = sapply(num_data_train, \(x) {
+  m = min(x, na.rm = TRUE)
   if (m <= 0) 1 - m else 0
 })
 
@@ -107,29 +110,31 @@ shift_amt <- sapply(num_data_train, \(x) {
 shift_amt[shift_amt > 0] |>
   t() |>
   as.data.frame() |>
-  `rownames<-`("") |>
+  `rownames=`("") |>
   kable()
 
 # Function that adds the stored shift to each column.
-apply_shift <- function(df, shifts) {
-  for (col in names(shifts)) df[[col]] <- df[[col]] + shifts[[col]]
+apply_shift = function(df, shifts) {
+  for (col in names(shifts)) df[[col]] = df[[col]] + shifts[[col]]
   df
 }
 
 # Apply the shift, then apply Box-Cox, center, and scale.
-num_shifted_train <- apply_shift(num_data_train, shift_amt) |> as.data.frame()
+num_shifted_train = apply_shift(num_data_train, shift_amt) |> as.data.frame()
 
-pp <- preProcess(num_shifted_train, method = c("BoxCox", "center", "scale"))
-lambdas <- sapply(pp$bc, \(x) x$lambda)
+pp = preProcess(num_shifted_train, method = c("BoxCox", "center", "scale"))
+lambdas = sapply(pp$bc, \(x) x$lambda)
 lambdas
 
-train_pp <- predict(pp, num_shifted_train)
-train_pp <- train_pp |> cbind(train |> dplyr::select(!where(is.numeric), goals))
+train_pp = predict(pp, num_shifted_train)
+train_pp = train_pp |> cbind(
+  train |> dplyr::select(!where(is.numeric), goals, match_id))
 
 # Apply same shift and pre-processing to test data.
-test_shifted <- apply_shift(test |> dplyr::select(all_of(names(num_data_train))), shift_amt)
-test_pp <- predict(pp, as.data.frame(test_shifted))
-test_pp <- test_pp |> cbind(test |> dplyr::select(!where(is.numeric), goals))
+test_shifted = apply_shift(test |> dplyr::select(all_of(names(num_data_train))), shift_amt)
+test_pp = predict(pp, as.data.frame(test_shifted))
+test_pp = test_pp |> cbind(
+  test |> dplyr::select(!where(is.numeric), goals, match_id))
 ```
 
 ```{r}
@@ -138,13 +143,14 @@ train_pp |>
   dplyr::select(goals_plus_one) |>
   preProcess(method = c("BoxCox"))
 
-train_pp <- train_pp |>
+train_pp = train_pp |>
   mutate(log_goals_plus_one = log(goals + 1))
 
-test_pp <- test_pp |>
+test_pp = test_pp |>
   mutate(log_goals_plus_one = log(goals + 1))
 
 train_pp |>
+  select(-match_id) |>
   pivot_longer(cols = where(is.numeric), names_to = "variable", values_to = "value") |>
   ggplot(aes(x = value)) +
   geom_histogram(bins = 20, fill = "#3a86d4", colour = "white") +
@@ -159,48 +165,66 @@ train_pp |>
 
 ```{r}
 # Model 1: Linear Regression w/ Opponent
-lm_1 = lm(goals ~ . - log_goals_plus_one, train_pp)
+lm_1 = lm(goals ~ . - log_goals_plus_one - match_id, train_pp)
 summary(lm_1)
+
+coeftest(lm_1, vcov = vcovCL, cluster = train_pp$match_id)
 
 # Model 2: Linear Regression w/o Opponent
 lm_2 = lm(goals ~ . - log_goals_plus_one - opponent_shots - opponent_passes
-          - opponent_pass_accuracy_pct, train_pp)
+          - opponent_pass_accuracy_pct - match_id, train_pp)
 summary(lm_2)
 
+coeftest(lm_2, vcov = vcovCL, cluster = train_pp$match_id)
+
 # Model 3: Linear Regression on Log Goals w/ Opponent
-lm_3 = lm(log_goals_plus_one ~ . - goals, train_pp)
+lm_3 = lm(log_goals_plus_one ~ . - goals - match_id, train_pp)
 summary(lm_3)
+
+coeftest(lm_3, vcov = vcovCL, cluster = train_pp$match_id)
 
 # Model 4: Linear Regression on Log Goals w/ Opponent
 lm_4 = lm(log_goals_plus_one ~ . - goals - opponent_shots - opponent_passes
-          - opponent_pass_accuracy_pct, train_pp)
+          - opponent_pass_accuracy_pct - match_id, train_pp)
 summary(lm_4)
+
+coeftest(lm_4, vcov = vcovCL, cluster = train_pp$match_id)
 ```
 
 ## Poisson Regression
 
 ```{r}
 # Model 5: Poisson Regression w/ Opponent
-pois_1 = glm(goals ~ . - log_goals_plus_one, family = poisson, train_pp)
+pois_1 = glm(goals ~ . - log_goals_plus_one - match_id, family = poisson, train_pp)
 summary(pois_1)
 
+coeftest(pois_1, vcov = vcovCL, cluster = train_pp$match_id)
+
+# Calculate Dispersion Value
 sum(residuals(pois_1,type="pearson")^2 / pois_1$df.residual)
 
 # Model 6: Poisson Regression w/o Opponent
 pois_2 = glm(goals ~ . - log_goals_plus_one - opponent_shots - opponent_passes
-          - opponent_pass_accuracy_pct, family = poisson, train_pp)
+          - opponent_pass_accuracy_pct - match_id, family = poisson, train_pp)
 summary(pois_2)
 
+coeftest(pois_2, vcov = vcovCL, cluster = train_pp$match_id)
+
+# Calculate Dispersion Value
 sum(residuals(pois_2,type="pearson")^2 / pois_2$df.residual)
 
 # Model 7: Quasi-Poisson Regression w/ Opponent
-qpois_1 = glm(goals ~ . - log_goals_plus_one, family = quasipoisson, train_pp)
+qpois_1 = glm(goals ~ . - log_goals_plus_one - match_id, family = quasipoisson, train_pp)
 summary(qpois_1)
+
+coeftest(qpois_1, vcov = vcovCL, cluster = train_pp$match_id)
 
 # Model 8: Quasi-Poisson Regression w/o Opponent
 qpois_2 = glm(goals ~ . - log_goals_plus_one - opponent_shots - opponent_passes
-          - opponent_pass_accuracy_pct, family = quasipoisson, train_pp)
+          - opponent_pass_accuracy_pct - match_id, family = quasipoisson, train_pp)
 summary(qpois_2)
+
+coeftest(qpois_2, vcov = vcovCL, cluster = train_pp$match_id)
 ```
 
 # Model Metrics
