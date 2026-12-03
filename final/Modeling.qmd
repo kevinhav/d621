@@ -4,7 +4,7 @@ author:
   - name: Kevin Havis
   - name: Michael Drake
   - name: Rebecca Bronsteain
-  - name: Aaliyah John-Henry
+  - name: Aaliyah John-Harry
 date: today
 format:
   pdf:
@@ -223,7 +223,8 @@ qpois_2 = glm(goals ~ . - log_goals_plus_one - opponent_shots - opponent_passes
           - opponent_pass_accuracy_pct - match_id, family = quasipoisson, train_pp)
 summary(qpois_2)
 
-coeftest(qois_1, vcov = vcovCL, cluster = train_pp$match_id)
+coeftest(qpois_2, vcov = vcovCL,
+         cluster = train_pp$match_id)
 ```
 
 # Model Metrics
