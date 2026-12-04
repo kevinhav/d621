@@ -58,7 +58,7 @@ The predictor `passes_per_shot` is removed due to high collinearity with `shots_
 ```{r}
 # Select features for modeling
 model_data_slice = model_data |>
-  dplyr::select(-(match_date:opponent_name), -passes_per_shot) |>
+  dplyr::select(-match_date, -(team_id:opponent_name), -passes_per_shot) |>
   mutate(home = as.factor(home))
 ```
 
@@ -78,6 +78,13 @@ colSums(is.na(model_data_slice))
 
 # Data Stratification
 
+When developing a model, it is good practice to split the full training
+data into two parts: a training set and a test set. The model is built
+using the training set and then used to predict outcomes for the test
+set. Checking performance on the test set matters because a model will
+always look best on the data it was built from. The test set shows how
+the model is likely to perform on new matches. The split is 80/20 and is done at the match level: each match is randomly assigned to either the training or the test set. Because every match produces two observations (one per team), keeping both together prevents the model from seeing one side of a match during training and then being tested on the other side. Since each observation includes opponent statistics, the two rows are nearly mirror images, and splitting them up would make the test results look better than they really are.
+
 ```{r}
 # Split data into test and training sets
 set.seed(7284)
@@ -94,6 +101,17 @@ nrow(test) / n_distinct(test$match_id)
 ```
 
 # Data Transformations
+
+As noted earlier, several predictors are skewed rather than bell-shaped.
+Transforming them to be more symmetric helps keep extreme values from
+having too strong of an influence and generally leads to more stable
+models. We used the Box-Cox transformation, a common method for reducing
+skew. It requires all values to be strictly positive, so predictors
+containing zero or negative values were first shifted so that their
+minimum is 1. Shifting by a constant does not change the order or
+relative spacing of the values. The table below shows the amount each
+predictor was shifted by. The Box-Cox transformation was then applied to
+the predictors that needed it.
 
 ```{r}
 # Shift data and check for Box Cox transformations
@@ -137,6 +155,14 @@ test_pp = test_pp |> cbind(
   test |> dplyr::select(!where(is.numeric), goals, match_id))
 ```
 
+The output below shows the recommended Box-Cox lambda for the target
+variable `goals`. The recommended lambda value is 0, which points to a
+log transformation.
+
+The density plots below show the distributions of the numeric variables after Box-Cox transformations, which are less skewed than before. The transformed predictors will be used when generating the models. The log-transformed goals will be used in only one of the linear models, for comparison. The remaining models will use goals as is. This keeps the results easy to interpret in terms of actual goals, and the Poisson and Quasi-Poisson models are designed for count data and already work on a log scale through their log link.
+
+Because many matches end with zero goals, and a log or Box-Cox transformation can't be applied to zero, 1 was added to goals before transforming. Predictions from the log model are converted back to the original goals scale (by exponentiating and subtracting 1) before being compared with the other models.
+
 ```{r}
 train_pp |>
   mutate(goals_plus_one = goals + 1) |>
@@ -150,7 +176,7 @@ test_pp = test_pp |>
   mutate(log_goals_plus_one = log(goals + 1))
 
 train_pp |>
-  select(-match_id) |>
+  select(-match_id, -goals) |>
   pivot_longer(cols = where(is.numeric), names_to = "variable", values_to = "value") |>
   ggplot(aes(x = value)) +
   geom_histogram(bins = 20, fill = "#3a86d4", colour = "white") +
@@ -161,7 +187,13 @@ train_pp |>
 
 # Build Models
 
+Four different models are generated to predict the number of goals a team will score in a match: (1) Linear (raw goals), (2) Linear with log-transformed goals, (3) Poisson, and (4) Quasi-Poisson. The purpose of this section is to evaluate which modeling method performs best, based on how well each model predicts goals during cross-validation. Further evaluation, such as predictor selection, will be performed later in this report using the selected method. All four models will use the full set of predictors. 
+
 ## Linear Regression
+
+The first summary below shows the results of the first linear model, which uses `goals` as the target variable. Four predictors are statistically significant (p < 0.05). Model performance and coefficients are further discussed later in this report.
+
+As previously mentioned, each match has two observations, one for each team. Because these observations are closely related, they are not truly independent, and the standard errors from an ordinary linear model would be too optimistic. To account for this, clustered standard errors are used. The second summary below shows the results of the first linear model adjusted for clustering by `match_id`. Clustering does not change the coefficients, but it adjusts the standard errors and p-values. The same four predictors remain significant (p < 0.05).
 
 ```{r}
 # Model 1: Linear Regression w/ Opponent
@@ -169,252 +201,395 @@ lm_1 = lm(goals ~ . - log_goals_plus_one - match_id, train_pp)
 summary(lm_1)
 
 coeftest(lm_1, vcov = vcovCL, cluster = train_pp$match_id)
+```
 
-# Model 2: Linear Regression w/o Opponent
-lm_2 = lm(goals ~ . - log_goals_plus_one - opponent_shots - opponent_passes
-          - opponent_pass_accuracy_pct - match_id, train_pp)
+The first summary below shows the results of the second linear model, which uses the log-transformed goals as the target variable. Five predictors are statistically significant (p < 0.05). Model performance and coefficients are further discussed later in this report.
+
+The second summary below shows the results of the second linear model adjusted for clustering by `match_id`. Clustering does not change the coefficients, but it adjusts the standard errors and p-values. The same five predictors remain significant (p < 0.05).
+
+```{r}
+# Model 2: Linear Regression on Log Goals w/ Opponent
+lm_2 = lm(log_goals_plus_one ~ . - goals - match_id, train_pp)
 summary(lm_2)
 
 coeftest(lm_2, vcov = vcovCL, cluster = train_pp$match_id)
-
-# Model 3: Linear Regression on Log Goals w/ Opponent
-lm_3 = lm(log_goals_plus_one ~ . - goals - match_id, train_pp)
-summary(lm_3)
-
-coeftest(lm_3, vcov = vcovCL, cluster = train_pp$match_id)
-
-# Model 4: Linear Regression on Log Goals w/ Opponent
-lm_4 = lm(log_goals_plus_one ~ . - goals - opponent_shots - opponent_passes
-          - opponent_pass_accuracy_pct - match_id, train_pp)
-summary(lm_4)
-
-coeftest(lm_4, vcov = vcovCL, cluster = train_pp$match_id)
 ```
 
 ## Poisson Regression
 
+The first summary below shows the results of the Poisson model, which uses `goals` as the target variable. Seven predictors are statistically significant (p < 0.05). Model performance and coefficients are further discussed later in this report.
+
+The second summary below shows the results of the second linear model adjusted for clustering by `match_id`. Clustering does not change the coefficients, but it adjusts the standard errors and p-values. There are now nine predictors that are significant (p < 0.05).
+
 ```{r}
-# Model 5: Poisson Regression w/ Opponent
+# Model 3: Poisson Regression w/ Opponent
 pois_1 = glm(goals ~ . - log_goals_plus_one - match_id, family = poisson, train_pp)
 summary(pois_1)
 
 coeftest(pois_1, vcov = vcovCL, cluster = train_pp$match_id)
+```
 
+In a Poisson regression model, the mean and variance are assumed to be equal. In practice this is often not the case. The variance may be higher or lower than the mean, which is called over- or underdispersion. When this happens, Quasi-Poisson is an alternative that adjusts for the difference. To check the assumption, a dispersion value is calculated from the model's residuals. A value above 1 indicates overdispersion, and a value below 1 indicates underdispersion. The dispersion value below is about 0.69, which suggests this model is slightly underdispersed. For underdispersed data, Quasi-Poisson would shrink the standard errors, making more predictors appear significant. The Poisson model keeps the larger standard errors, so it is the more cautious choice and is preferred here. Quasi-Poisson is still run for comparison, though it gives the same coefficients and predictions as Poisson, and only the standard errors and p-values differ.
+
+```{r}
 # Calculate Dispersion Value
-sum(residuals(pois_1,type="pearson")^2 / pois_1$df.residual)
+sum(residuals(pois_1,type="pearson")^2 / pois_1$df.residual) |>
+  kable(col.names = "Dispersion Value", digits = 3)
+```
 
-# Model 6: Poisson Regression w/o Opponent
-pois_2 = glm(goals ~ . - log_goals_plus_one - opponent_shots - opponent_passes
-          - opponent_pass_accuracy_pct - match_id, family = poisson, train_pp)
-summary(pois_2)
+The first summary below shows the results of the Quasi-Poisson model, which uses `goals` as the target variable. Nine predictors are statistically significant (p < 0.05). Model performance and coefficients are further discussed later in this report.
 
-coeftest(pois_2, vcov = vcovCL, cluster = train_pp$match_id)
+The second summary below shows the results of the second linear model adjusted for clustering by `match_id`. Clustering does not change the coefficients, but it adjusts the standard errors and p-values. The same nine predictors remain significant (p < 0.05).
 
-# Calculate Dispersion Value
-sum(residuals(pois_2,type="pearson")^2 / pois_2$df.residual)
-
-# Model 7: Quasi-Poisson Regression w/ Opponent
+```{r}
+# Model 4: Quasi-Poisson Regression w/ Opponent
 qpois_1 = glm(goals ~ . - log_goals_plus_one - match_id, family = quasipoisson, train_pp)
 summary(qpois_1)
 
 coeftest(qpois_1, vcov = vcovCL, cluster = train_pp$match_id)
-
-# Model 8: Quasi-Poisson Regression w/o Opponent
-qpois_2 = glm(goals ~ . - log_goals_plus_one - opponent_shots - opponent_passes
-          - opponent_pass_accuracy_pct - match_id, family = quasipoisson, train_pp)
-summary(qpois_2)
-
-coeftest(qpois_2, vcov = vcovCL, cluster = train_pp$match_id)
-```
-
-# Model Metrics
-
-Model #5 that uses Poisson Regression with opponent statistics performed the best on the train set, having the lowest MSE and RMSE, and the highest R^2.
-
-```{r metrics}
-
-get_metrics = function(model, data, model_name, set_name) {
-
-  actual = data$goals
-
-  if (inherits(model, "glm")) {
-    pred = predict(model, newdata = data, type = "response")
-  } else if (all.vars(formula(model))[1] == "log_goals_plus_one") {
-    pred = exp(predict(model, newdata = data)) - 1
-  } else {
-    pred = predict(model, newdata = data)
-  }
-
-  sse = sum((actual - pred)^2)
-  sst = sum((actual - mean(actual))^2)
-
-  f_stat = NA_real_
-  if (set_name == "Train" && !inherits(model, "glm")) {
-    f_stat = unname(summary(model)$fstatistic["value"])
-  }
-
-    metrics = data.frame(
-    Model  = model_name,
-    Set    = set_name,
-    MSE    = mean((actual - pred)^2),
-    RMSE   = sqrt(mean((actual - pred)^2)),
-    R2     = 1 - sse / sst,
-    F_stat = f_stat
-  )
-
-  predictions = data.frame(
-    Model     = model_name,
-    Set       = set_name,
-    Row       = seq_along(actual),
-    Actual    = actual,
-    Predicted = as.numeric(pred)
-  )
-
-  list(metrics = metrics, predictions = predictions)
-}
-```
-
-Model #2 that uses Ordinary Least Squares (OLS) regression without opponent statistics performed the best on the test set, having the lowest MSE and RMSE, and the highest R^2.
-
-```{r test-metrics}
-
-test_metrics = list(
-  get_metrics(lm_1, test_pp, "Model 1: Linear w/ Opponent", "Test"),
-  get_metrics(lm_2, test_pp, "Model 2: Linear w/o Opponent", "Test"),
-  get_metrics(lm_3, test_pp, "Model 3: Linear w/ Opponent (Log Goals)", "Test"),
-  get_metrics(lm_4, test_pp, "Model 4: Linear w/o Opponent (Log Goals)", "Test"),
-  get_metrics(pois_1, test_pp, "Model 5: Poisson w/ Opponent", "Test"),
-  get_metrics(pois_2, test_pp, "Model 6: Poisson w/o Opponent", "Test"),
-  get_metrics(qpois_1, test_pp, "Model 7: Quasi-Poisson w/ Opponent", "Test"),
-  get_metrics(qpois_2, test_pp, "Model 8: Quasi-Poisson w/o Opponent", "Test")
-)
-
-test_results = do.call(rbind, lapply(test_metrics, `[[`, "metrics"))
-test_preds   = do.call(rbind, lapply(test_metrics, `[[`, "predictions"))
-
-test_results |>
-  arrange(RMSE) |>
-  kable(digits = 3, row.names = FALSE)
 ```
 
 # Cross-Validation
 
 Grouped 5-fold cross-validation is run on the training set. Whole matches are assigned to folds, so both teams from a match always land in the same fold. The pre-processing steps (shift, Box-Cox, center, and scale) are re-fit inside each fold using only that fold's training matches, so nothing from the held-out matches influences the model.
 
-```{r cv-setup}
-f_goals_opp   <- goals ~ . - log_goals_plus_one - match_id
-f_goals_noopp <- goals ~ . - log_goals_plus_one - opponent_shots -
-  opponent_passes - opponent_pass_accuracy_pct - match_id
-f_log_opp     <- log_goals_plus_one ~ . - goals - match_id
-f_log_noopp   <- log_goals_plus_one ~ . - goals - opponent_shots -
-  opponent_passes - opponent_pass_accuracy_pct - match_id
+## Comparing Regression Methods
 
-model_specs <- list(
-  "Model 1: Linear w/ Opponent"              = list(type = "lm",           formula = f_goals_opp),
-  "Model 2: Linear w/o Opponent"             = list(type = "lm",           formula = f_goals_noopp),
-  "Model 3: Linear w/ Opponent (Log Goals)"  = list(type = "lm",           formula = f_log_opp),
-  "Model 4: Linear w/o Opponent (Log Goals)" = list(type = "lm",           formula = f_log_noopp),
-  "Model 5: Poisson w/ Opponent"             = list(type = "poisson",      formula = f_goals_opp),
-  "Model 6: Poisson w/o Opponent"            = list(type = "poisson",      formula = f_goals_noopp),
-  "Model 7: Quasi-Poisson w/ Opponent"       = list(type = "quasipoisson", formula = f_goals_opp),
-  "Model 8: Quasi-Poisson w/o Opponent"      = list(type = "quasipoisson", formula = f_goals_noopp)
+The first comparison asks which type of regression predicts held-out matches best. The four candidates all use the full set of predictors: linear regression on goals, linear regression on log goals, Poisson regression, and quasi-Poisson regression. Every prediction is converted back to the goals scale before scoring, so the metrics are directly comparable. The share of negative predictions is also reported, because a model that predicts fewer than zero goals is not describing the data correctly.
+
+```{r cv-method-folds}
+set.seed(7284)
+
+method_match_ids <- unique(train$match_id)
+
+method_fold_assignments <- tibble(
+  match_id = sample(method_match_ids),
+  fold = rep(
+    1:5,
+    length.out = length(method_match_ids)
+  )
 )
 
-fit_model <- function(spec, data) {
-  if (spec$type == "lm") {
-    lm(spec$formula, data = data)
-  } else {
-    glm(spec$formula, family = spec$type, data = data)
-  }
-}
+method_cv_data <- train |>
+  left_join(
+    method_fold_assignments,
+    by = "match_id"
+  )
 
-preprocess_fold <- function(fit_df, hold_df) {
-  fit_num <- fit_df |>
-    dplyr::select(where(is.numeric), -goals, -match_id)
-
-  shifts <- sapply(fit_num, \(x) {
-    m <- min(x, na.rm = TRUE)
-    if (m <= 0) 1 - m else 0
-  })
-
-  fit_shifted <- apply_shift(fit_num, shifts) |> as.data.frame()
-  pp_fold     <- preProcess(fit_shifted, method = c("BoxCox", "center", "scale"))
-
-  hold_shifted <- apply_shift(
-    hold_df |> dplyr::select(all_of(names(fit_num))), shifts
-  ) |> as.data.frame()
-
-  # Keep held-out values at or above the fold's training minimum so
-  # Box-Cox never receives a value it cannot transform.
-  hold_shifted[] <- Map(pmax, hold_shifted, sapply(fit_shifted, min))
-
-  fit_pp <- predict(pp_fold, fit_shifted) |>
-    cbind(fit_df |> dplyr::select(!where(is.numeric), goals, match_id)) |>
-    mutate(log_goals_plus_one = log(goals + 1))
-
-  hold_pp <- predict(pp_fold, hold_shifted) |>
-    cbind(hold_df |> dplyr::select(!where(is.numeric), goals, match_id)) |>
-    mutate(log_goals_plus_one = log(goals + 1))
-
-  list(fit = fit_pp, hold = hold_pp)
-}
-```
-
-```{r cv-run}
-# Assign whole matches to 5 folds
-set.seed(7284)
-cv_folds <- group_vfold_cv(train, group = match_id, v = 5)
-
-cv_metrics <- list()
-
-for (i in seq_len(nrow(cv_folds))) {
-  split    <- cv_folds$splits[[i]]
-  fold_dat <- preprocess_fold(analysis(split), assessment(split))
-
-  for (m in names(model_specs)) {
-    mod <- fit_model(model_specs[[m]], fold_dat$fit)
-
-    # Reuses get_metrics() from the Model Metrics section
-    fold_train <- get_metrics(mod, fold_dat$fit,  m, "Train")$metrics
-    fold_valid <- get_metrics(mod, fold_dat$hold, m, "Validation")$metrics
-
-    cv_metrics[[length(cv_metrics) + 1]] <- cbind(
-      Fold = i, rbind(fold_train, fold_valid)
-    )
-  }
-}
-
-cv_results <- do.call(rbind, cv_metrics)
-```
-
-The table below shows the average and the fold-to-fold spread (standard deviation) of each metric. Train rows are performance on the matches a model learned from, and Validation rows are performance on the matches it did not see.
-
-```{r cv-summary}
-cv_summary <- cv_results |>
-  group_by(Model, Set) |>
+method_fold_summary <- method_cv_data |>
+  group_by(fold) |>
   summarise(
-    RMSE_mean = mean(RMSE), RMSE_sd = sd(RMSE),
-    R2_mean   = mean(R2),   R2_sd   = sd(R2),
+    Matches = n_distinct(match_id),
+    Observations = n(),
     .groups = "drop"
   )
 
-cv_summary |>
-  arrange(Set, RMSE_mean) |>
-  kable(digits = 3)
+kable(
+  method_fold_summary,
+  caption = "Match-grouped cross-validation folds"
+)
 ```
 
-```{r cv-plot}
-#| fig-cap: "Validation RMSE by Fold for Each Model"
+The training dataset was successfully divided into five equally sized folds, each containing 292 unique matches and 584 team-level observations. Validation checks confirmed that all observations were assigned to a fold and that observations belonging to the same match remained together. This ensures that each cross-validation iteration uses approximately 80% of the training dataset for model fitting and 20% for validation without introducing overlap between matches.
 
-cv_results |>
-  filter(Set == "Validation") |>
-  ggplot(aes(x = RMSE, y = reorder(Model, RMSE, FUN = mean))) +
-  geom_point(colour = "#3a86d4", size = 2.5, alpha = 0.8) +
-  labs(x = "Validation RMSE (one point per fold)", y = NULL) +
-  theme_minimal(base_size = 9.6)
+```{r cv-method-fold-checks}
+method_fold_validation <- method_cv_data |>
+  group_by(match_id) |>
+  summarise(
+    Number_of_Folds = n_distinct(fold),
+    .groups = "drop"
+  )
+
+stopifnot(
+  all(method_fold_validation$Number_of_Folds == 1),
+  !anyNA(method_cv_data$fold),
+  nrow(method_cv_data) == nrow(train)
+)
+```
+
+```{r cv-method-preprocess}
+method_preprocess_fold <- function(
+    analysis_data,
+    assessment_data,
+    predictors
+) {
+
+  numeric_vars <- predictors[
+    vapply(
+      analysis_data[predictors],
+      is.numeric,
+      logical(1)
+    )
+  ]
+
+  analysis_numeric <- analysis_data |>
+    dplyr::select(all_of(numeric_vars))
+
+  assessment_numeric <- assessment_data |>
+    dplyr::select(all_of(numeric_vars))
+
+  # Calculate shifts using fold training data only
+  shifts <- sapply(
+    analysis_numeric,
+    function(x) {
+      minimum <- min(x, na.rm = TRUE)
+
+      if (minimum <= 0) {
+        1 - minimum
+      } else {
+        0
+      }
+    }
+  )
+
+  # Apply the same shifts to both datasets
+  for (variable in numeric_vars) {
+
+    analysis_numeric[[variable]] <-
+      analysis_numeric[[variable]] +
+      shifts[[variable]]
+
+    assessment_numeric[[variable]] <-
+      assessment_numeric[[variable]] +
+      shifts[[variable]]
+  }
+
+  # Estimate preprocessing parameters
+  pp_fold <- caret::preProcess(
+    as.data.frame(analysis_numeric),
+    method = c(
+      "BoxCox",
+      "center",
+      "scale"
+    )
+  )
+
+  analysis_processed <- predict(
+    pp_fold,
+    as.data.frame(analysis_numeric)
+  )
+
+  assessment_processed <- predict(
+    pp_fold,
+    as.data.frame(assessment_numeric)
+  )
+
+  # Replace numeric predictors with processed values
+  analysis_data[numeric_vars] <-
+    analysis_processed[numeric_vars]
+
+  assessment_data[numeric_vars] <-
+    assessment_processed[numeric_vars]
+
+  stopifnot(
+    all(is.finite(as.matrix(
+      analysis_data[numeric_vars]
+    ))),
+    all(is.finite(as.matrix(
+      assessment_data[numeric_vars]
+    )))
+  )
+
+  list(
+    analysis = analysis_data,
+    assessment = assessment_data
+  )
+}
+```
+
+```{r cv-method-metrics-function}
+method_calculate_metrics <- function(actual, predicted) {
+
+  tibble(
+    RMSE = sqrt(
+      mean((actual - predicted)^2)
+    ),
+
+    MAE = mean(
+      abs(actual - predicted)
+    ),
+
+    R2 = 1 -
+      sum((actual - predicted)^2) /
+      sum((actual - mean(actual))^2),
+
+    Pct_Negative = mean(predicted < 0) * 100
+  )
+}
+```
+
+```{r cv-method-function}
+method_run_grouped_cv <- function(data, models) {
+
+  formulas <- lapply(models, formula)
+
+  predictors <- unique(
+    unlist(
+      lapply(
+        formulas,
+        function(f) {
+          attr(terms(f), "term.labels")
+        }
+      )
+    )
+  )
+
+  bind_rows(
+    lapply(sort(unique(data$fold)), function(k) {
+
+      analysis_data <- data |>
+        filter(fold != k)
+
+      assessment_data <- data |>
+        filter(fold == k)
+
+      stopifnot(
+        length(
+          intersect(
+            analysis_data$match_id,
+            assessment_data$match_id
+          )
+        ) == 0
+      )
+
+      processed <- method_preprocess_fold(
+        analysis_data,
+        assessment_data,
+        predictors
+      )
+
+      # The log-goals model needs its response created inside each fold
+      analysis_processed <- processed$analysis |>
+        mutate(log_goals_plus_one = log(goals + 1))
+
+      assessment_processed <- processed$assessment |>
+        mutate(log_goals_plus_one = log(goals + 1))
+
+      bind_rows(
+        lapply(names(models), function(model_name) {
+
+          original <- models[[model_name]]
+
+          if (inherits(original, "glm")) {
+
+            model <- glm(
+              formula = formula(original),
+              data = analysis_processed,
+              family = family(original)
+            )
+
+            predictions <- predict(
+              model,
+              newdata = assessment_processed,
+              type = "response"
+            )
+
+            stopifnot(model$converged)
+
+          } else {
+
+            model <- lm(
+              formula = formula(original),
+              data = analysis_processed
+            )
+
+            predictions <- predict(
+              model,
+              newdata = assessment_processed
+            )
+
+            # Convert log-goals predictions back to the goals scale
+            if (all.vars(formula(original))[1] == "log_goals_plus_one") {
+              predictions <- exp(predictions) - 1
+            }
+          }
+
+          stopifnot(all(is.finite(predictions)))
+
+          tibble(
+            Model = model_name,
+            Fold = k,
+            Match_ID = assessment_data$match_id,
+            Actual = assessment_data$goals,
+            Predicted = as.numeric(predictions)
+          )
+        })
+      )
+    })
+  )
+}
+```
+
+```{r cv-method-run}
+method_candidate_models <- list(
+  "Linear" = lm_1,
+  "Linear (Log Goals)" = lm_2,
+  "Poisson" = pois_1,
+  "Quasi-Poisson" = qpois_1
+)
+
+method_cv_predictions <- method_run_grouped_cv(
+  method_cv_data,
+  method_candidate_models
+)
+```
+
+```{r cv-method-fold-metrics}
+method_cv_fold_metrics <- method_cv_predictions |>
+  group_by(Model, Fold) |>
+  group_modify(
+    ~ method_calculate_metrics(
+      .x$Actual,
+      .x$Predicted
+    )
+  ) |>
+  ungroup()
+```
+
+The table below summarizes the results from 5-fold cross-validation of the four models, using the training set only, with folds grouped by `match_id` so that both observations from a match stay together. For the log-transformed model, predictions were converted back to the goals scale before calculating the metrics, so all four models can be compared fairly. The Poisson and Quasi-Poisson models performed equally well on RMSE, MAE, and R^2, and performed the best of the four models. This tie is expected, because the two models produce identical predictions and differ only in their standard errors. Based on the earlier discussion of underdispersion, the Poisson model's more conservative standard errors make it the better choice for judging which predictors are significant.
+
+```{r cv-method-summary}
+method_cv_summary <- method_cv_predictions |>
+  group_by(Model) |>
+  group_modify(
+    ~ method_calculate_metrics(
+      .x$Actual,
+      .x$Predicted
+    )
+  ) |>
+  ungroup()
+
+method_cv_variability <- method_cv_fold_metrics |>
+  group_by(Model) |>
+  summarise(
+    RMSE_SD = sd(RMSE),
+    MAE_SD = sd(MAE),
+    .groups = "drop"
+  )
+
+method_cv_summary <- method_cv_summary |>
+  left_join(
+    method_cv_variability,
+    by = "Model"
+  ) |>
+  arrange(RMSE)
+
+kable(
+  method_cv_summary,
+  digits = 3,
+  caption = "Grouped cross-validation performance by regression method"
+)
 ```
 
 # Diagnostic Plots
+
+Before making a decision on which model to select, diagnostic plots are analyzed to ensure that there is nothing that needs to be accounted for in the residuals. The below sets of four plots show the residual plots, Q-Q plot, and leverage plots for each of the four models.
+
+The diagonal stripes in the residual plots are expected, since goals are whole numbers. The linear model on raw goals predicts negative goals for some observations, and its residuals spread out as predicted goals increase, which suggests it does not fit count data well. The negative predicted values in the log-transformed, Poisson, and Quasi-Poisson plots are on the log scale, so they do not imply negative goals. For example, a predicted value of -1 corresponds to about 0.37 expected goals once converted back. The raw linear model is different, since its predictions are in goals and can fall below zero.
+
+Log-transforming goals evens out the spread somewhat, but the residuals depart from normality. The Poisson and Quasi-Poisson models show a steadier spread across predicted values, which supports their use for count data. Their residuals are slightly smaller than expected at the high end, consistent with the underdispersion noted earlier. The two models produce nearly identical plots, as expected. No observations exceed Cook's distance, so no single match has undue influence on any model, though observation 1431 has relatively high leverage in all four.
+
+Overall, the residual plots for the Poisson and Quasi-Poisson models show no patterns that raise concern. The spread is steady across predicted values, no observations exceed Cook's distance, and the mild underdispersion is already accounted for. The weaknesses seen in the two linear models are consistent with the cross-validation results, where they performed worse. The Poisson model is therefore appropriate to carry forward.
 
 ```{r diag-plots1}
 #| fig-cap: "Diagnostic Plots for Linear Model #1"
@@ -423,25 +598,11 @@ par(mfrow = c(2, 2))
 plot(lm_1)
 ```
 
-```{r diag-plots2}
+```{r diag-plots3}
 #| fig-cap: "Diagnostic Plots for Linear Model #2"
 
 par(mfrow = c(2, 2))
 plot(lm_2)
-```
-
-```{r diag-plots3}
-#| fig-cap: "Diagnostic Plots for Linear Model #3"
-
-par(mfrow = c(2, 2))
-plot(lm_3)
-```
-
-```{r diag-plots4}
-#| fig-cap: "Diagnostic Plots for Linear Model #4"
-
-par(mfrow = c(2, 2))
-plot(lm_4)
 ```
 
 ```{r diag-plots5}
@@ -451,13 +612,6 @@ par(mfrow = c(2, 2))
 plot(pois_1)
 ```
 
-```{r diag-plots6}
-#| fig-cap: "Diagnostic Plots for Poisson Model #2"
-
-par(mfrow = c(2, 2))
-plot(pois_2)
-```
-
 ```{r diag-plots7}
 #| fig-cap: "Diagnostic Plots for Quasi-Poisson Model #1"
 
@@ -465,38 +619,6 @@ par(mfrow = c(2, 2))
 plot(qpois_1)
 ```
 
-```{r diag-plots8}
-#| fig-cap: "Diagnostic Plots for Quasi-Poisson Model #2"
-
-par(mfrow = c(2, 2))
-plot(qpois_2)
-```
-
-```{r pred-distributions}
-#| fig-cap: "Distribution of Predicted Goals in Test Set"
-
-test_preds |>
-  ggplot(aes(x = Predicted)) +
-  geom_density(bins = 20, fill = "#3a86d4", colour = "white") +
-  facet_wrap(~ Model, scales = "free", ncol = 2) +
-  labs(x = NULL, y = "Count")
-```
-
-The distributions above show that the 4 linear models have nearly normal distributions, whereas the 4 Poisson models are right skewed, which is closer to the shape of actual goal totals. The 4 linear models also produce negative predictions, which is not possible for a goal count. Below is the number of negative predictions for each model on the test set. This is an important check, because a model that predicts less than zero goals is not describing the data correctly.
-
-```{r}
-test_preds |>
-  group_by(Model) |>
-  summarise(n_below_zero = sum(Predicted < 0),
-            n_total = n(),
-            pct_below_0 = mean(Predicted < 0) * 100,
-            .groups = "drop") |>
-  kable(digits = 1)
-
-```
-
-Between 2.5% and 4.5% of the linear model predictions fall below zero, while none of the Poisson or quasi-Poisson predictions do. Because of this, the linear models are removed from consideration for the final model, including Model 2, which had the lowest test error overall (RMSE of 0.946). Its edge over the best Poisson models (0.952) is small, and not large enough to justify a model that predicts impossible values. The final selection is therefore made among the 4 Poisson-family models.
-
 # Final Model Selection
 
-Among the Poisson-family models, Model 6 (standard Poisson regression without the opponent's statistics) had the lowest test error, with an RMSE of 0.952 compared with 0.962 for the version that included opponent statistics. Leaving out the opponent variables did not cost any accuracy on new data, and it gives a simpler model. The quasi-Poisson version (Model 8) made identical predictions, because it estimates the same coefficients. The only difference is that it rescales the standard errors using the dispersion estimate. Here, that estimate is about 0.69, below the value of 1 that Poisson assumes, which means goal totals vary slightly less than a Poisson model expects. Quasi-Poisson responds by shrinking the standard errors, which would make several variables look more significant. Since the standard Poisson standard errors are larger, they give the more cautious reading, so Model 6 is selected.
+Among the Poisson-family models, Model 3 (standard Poisson regression) and Model 4 (Quasi-Poisson regression) had the lowest test error, with an RMSE of 0.977 compared with 0.994 and 0.999 for the linear and linear with log-transformed goals models, respectively. The Quasi-Poisson version made identical predictions, because it estimates the same coefficients. The only difference is that it rescales the standard errors using the dispersion estimate. Here, that estimate is about 0.69, below the value of 1 that Poisson assumes, which means goal totals vary slightly less than a Poisson model expects. Quasi-Poisson responds by shrinking the standard errors, which would make several variables look more significant. Since the standard Poisson standard errors are larger, they give the more cautious reading, so Model 3 is selected.
