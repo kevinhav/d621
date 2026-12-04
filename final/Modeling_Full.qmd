@@ -1,0 +1,2266 @@
+---
+title: "Soccer Goal-Scoring Models"
+author:
+  - name: Kevin Havis
+  - name: Michael Drake
+  - name: Rebecca Bronsteain
+  - name: Aaliyah John-Harry
+date: today
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    fig-width: 7
+    fig-height: 4.5
+    fig-pos: "H"
+execute:
+  echo: false
+  warning: false
+  message: false
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+library(dplyr)
+library(readr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(caret)
+library(sandwich)
+library(lmtest)
+library(rsample)
+library(car)
+library(broom)
+```
+
+# Load and Select Data for Modeling
+
+```{r}
+# Load the cleaned team-match dataset
+local_path = "processed_data/soccer_model_features.csv"
+
+# GitHub fallback
+github_url = paste0(
+  "https://raw.githubusercontent.com/",
+  "kevinhav/d621/modeling/final/processed_data/",
+  "soccer_model_features.csv"
+)
+
+model_data = read_csv(
+  if (file.exists(local_path)) local_path else github_url,
+  show_col_types = FALSE
+)
+```
+
+The predictor `passes_per_shot` is removed due to high collinearity with `shots_per_100_passes`.
+
+```{r}
+# Select features for modeling
+model_data_slice = model_data |>
+  dplyr::select(-match_date, -team_name, -opponent_name, -passes_per_shot) |>
+  mutate(home = as.factor(home))
+```
+
+# Missing Values
+
+Only 2 of the 3652 observations have missing values, both in the `shot_accuracy_pct` predictor. These occur for team-match combinations where no shots were attempted, so accuracy is undefined (zero shots means dividing by zero). Filling in 0% would wrongly suggest the team shot and missed everything. Because the 2 observations make up a small share of the data, they are removed from the dataset.
+
+```{r miss-values}
+
+colSums(is.na(model_data_slice))
+
+model_data_slice = model_data_slice |>
+  filter(if_all(everything(), ~ !is.na(.x)))
+
+colSums(is.na(model_data_slice))
+```
+
+# Data Stratification
+
+When developing a model, it is good practice to split the full training
+data into two parts: a training set and a test set. The model is built
+using the training set and then used to predict outcomes for the test
+set. Checking performance on the test set matters because a model will
+always look best on the data it was built from. The test set shows how
+the model is likely to perform on new matches. The split is 80/20 and is done at the match level: each match is randomly assigned to either the training or the test set. Because every match produces two observations (one per team), keeping both together prevents the model from seeing one side of a match during training and then being tested on the other side. Since each observation includes opponent statistics, the two rows are nearly mirror images, and splitting them up would make the test results look better than they really are.
+
+```{r}
+# Split data into test and training sets
+set.seed(7284)
+
+match_ids  = unique(model_data_slice$match_id)
+train_ids  = sample(match_ids, size = 0.8 * length(match_ids))
+
+train = model_data_slice |> filter(match_id %in% train_ids)
+test  = model_data_slice |> filter(!match_id %in% train_ids)
+
+# Check that both test and train have both teams from each match
+nrow(train) / n_distinct(train$match_id)
+nrow(test) / n_distinct(test$match_id)
+```
+
+# Data Transformations
+
+As noted earlier, several predictors are skewed rather than bell-shaped.
+Transforming them to be more symmetric helps keep extreme values from
+having too strong of an influence and generally leads to more stable
+models. We used the Box-Cox transformation, a common method for reducing
+skew. It requires all values to be strictly positive, so predictors
+containing zero or negative values were first shifted so that their
+minimum is 1. Shifting by a constant does not change the order or
+relative spacing of the values. The table below shows the amount each
+predictor was shifted by. The Box-Cox transformation was then applied to
+the predictors that needed it.
+
+```{r}
+# Shift data and check for Box Cox transformations
+num_data_train = train |>
+  dplyr::select(where(is.numeric), -goals, -match_id)
+
+# Shift data that has values at or below 0.
+shift_amt = sapply(num_data_train, \(x) {
+  m = min(x, na.rm = TRUE)
+  if (m <= 0) 1 - m else 0
+})
+
+# View which columns will get shifted.
+shift_amt[shift_amt > 0] |>
+  t() |>
+  as.data.frame() |>
+  `rownames<-`("") |>
+  kable()
+
+# Function that adds the stored shift to each column.
+apply_shift = function(df, shifts) {
+  for (col in names(shifts)) df[[col]] = df[[col]] + shifts[[col]]
+  df
+}
+
+# Apply the shift, then apply Box-Cox, center, and scale.
+num_shifted_train = apply_shift(num_data_train, shift_amt) |> as.data.frame()
+
+pp = preProcess(num_shifted_train, method = c("BoxCox", "center", "scale"))
+lambdas = sapply(pp$bc, \(x) x$lambda)
+lambdas
+
+train_pp = predict(pp, num_shifted_train)
+train_pp = train_pp |> cbind(
+  train |> dplyr::select(!where(is.numeric), goals, match_id))
+
+# Apply same shift and pre-processing to test data.
+test_shifted = apply_shift(test |> dplyr::select(all_of(names(num_data_train))), shift_amt)
+test_pp = predict(pp, as.data.frame(test_shifted))
+test_pp = test_pp |> cbind(
+  test |> dplyr::select(!where(is.numeric), goals, match_id))
+```
+
+The output below shows the recommended Box-Cox lambda for the target
+variable `goals`. The recommended lambda value is 0, which points to a
+log transformation.
+
+The density plots below show the distributions of the numeric variables after Box-Cox transformations, which are less skewed than before. The transformed predictors will be used when generating the models. The log-transformed goals will be used in only one of the linear models, for comparison. The remaining models will use goals as is. This keeps the results easy to interpret in terms of actual goals, and the Poisson and Quasi-Poisson models are designed for count data and already work on a log scale through their log link.
+
+Because many matches end with zero goals, and a log or Box-Cox transformation can't be applied to zero, 1 was added to goals before transforming. Predictions from the log model are converted back to the original goals scale (by exponentiating and subtracting 1) before being compared with the other models.
+
+```{r}
+train_pp |>
+  mutate(goals_plus_one = goals + 1) |>
+  dplyr::select(goals_plus_one) |>
+  preProcess(method = c("BoxCox"))
+
+train_pp = train_pp |>
+  mutate(log_goals_plus_one = log(goals + 1))
+
+test_pp = test_pp |>
+  mutate(log_goals_plus_one = log(goals + 1))
+
+train_pp |>
+  select(-match_id, -goals) |>
+  pivot_longer(cols = where(is.numeric), names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 20, fill = "#3a86d4", colour = "white") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(x = NULL, y = "Count", title = "Variable Distributions") +
+  theme_minimal(base_size = 9.6)
+```
+
+# Build Models
+
+Four different models are generated to predict the number of goals a team will score in a match: (1) Linear (raw goals), (2) Linear with log-transformed goals, (3) Poisson, and (4) Quasi-Poisson. The purpose of this section is to evaluate which modeling method performs best, based on how well each model predicts goals during cross-validation. Further evaluation, such as predictor selection, will be performed later in this report using the selected method. All four models will use the full set of predictors. 
+
+## Linear Regression
+
+The first summary below shows the results of the first linear model, which uses `goals` as the target variable. Four predictors are statistically significant (p < 0.05). Model performance and coefficients are further discussed later in this report.
+
+As previously mentioned, each match has two observations, one for each team. Because these observations are closely related, they are not truly independent, and the standard errors from an ordinary linear model would be too optimistic. To account for this, clustered standard errors are used. The second summary below shows the results of the first linear model adjusted for clustering by `match_id`. Clustering does not change the coefficients, but it adjusts the standard errors and p-values. The same four predictors remain significant (p < 0.05).
+
+```{r}
+# Model 1: Linear Regression
+lm_1 = lm(goals ~  
+                goals_conceded +
+                passes_attempted +
+                passes_accurate +
+                shots +
+                on_target_tagged +
+                pass_share_pct +
+                pass_accuracy_pct +
+                shots_per_100_passes +
+                shot_accuracy_pct +
+                opponent_shots +
+                opponent_passes +
+                opponent_pass_accuracy_pct +
+                league +
+                home,
+          train_pp)
+summary(lm_1)
+
+coeftest(lm_1, vcov = vcovCL, cluster = train_pp$match_id)
+```
+
+The first summary below shows the results of the second linear model, which uses the log-transformed goals as the target variable. Five predictors are statistically significant (p < 0.05). Model performance and coefficients are further discussed later in this report.
+
+The second summary below shows the results of the second linear model adjusted for clustering by `match_id`. Clustering does not change the coefficients, but it adjusts the standard errors and p-values. The same five predictors remain significant (p < 0.05).
+
+```{r}
+# Model 2: Linear Regression on Log Goals
+lm_2 = lm(log_goals_plus_one ~  
+                goals_conceded +
+                passes_attempted +
+                passes_accurate +
+                shots +
+                on_target_tagged +
+                pass_share_pct +
+                pass_accuracy_pct +
+                shots_per_100_passes +
+                shot_accuracy_pct +
+                opponent_shots +
+                opponent_passes +
+                opponent_pass_accuracy_pct +
+                league +
+                home,
+          train_pp)
+summary(lm_2)
+
+coeftest(lm_2, vcov = vcovCL, cluster = train_pp$match_id)
+```
+
+## Poisson Regression
+
+The first summary below shows the results of the Poisson model, which uses `goals` as the target variable. Seven predictors are statistically significant (p < 0.05). Model performance and coefficients are further discussed later in this report.
+
+The second summary below shows the results of the second linear model adjusted for clustering by `match_id`. Clustering does not change the coefficients, but it adjusts the standard errors and p-values. There are now nine predictors that are significant (p < 0.05).
+
+```{r}
+# Model 3: Poisson Regression
+pois_1 = glm(goals ~  
+                goals_conceded +
+                passes_attempted +
+                passes_accurate +
+                shots +
+                on_target_tagged +
+                pass_share_pct +
+                pass_accuracy_pct +
+                shots_per_100_passes +
+                shot_accuracy_pct +
+                opponent_shots +
+                opponent_passes +
+                opponent_pass_accuracy_pct +
+                league +
+                home,
+             family = poisson(link = "log"), train_pp)
+summary(pois_1)
+
+coeftest(pois_1, vcov = vcovCL, cluster = train_pp$match_id)
+```
+
+In a Poisson regression model, the mean and variance are assumed to be equal. In practice this is often not the case. The variance may be higher or lower than the mean, which is called over- or underdispersion. When this happens, Quasi-Poisson is an alternative that adjusts for the difference. To check the assumption, a dispersion value is calculated from the model's residuals. A value above 1 indicates overdispersion, and a value below 1 indicates underdispersion. The dispersion value below is about 0.69, which suggests this model is slightly underdispersed. For underdispersed data, Quasi-Poisson would shrink the standard errors, making more predictors appear significant. The Poisson model keeps the larger standard errors, so it is the more cautious choice and is preferred here. Quasi-Poisson is still run for comparison, though it gives the same coefficients and predictions as Poisson, and only the standard errors and p-values differ.
+
+```{r}
+# Calculate Dispersion Value
+sum(residuals(pois_1,type="pearson")^2 / pois_1$df.residual) |>
+  kable(col.names = "Dispersion Value", digits = 3)
+```
+
+The first summary below shows the results of the Quasi-Poisson model, which uses `goals` as the target variable. Nine predictors are statistically significant (p < 0.05). Model performance and coefficients are further discussed later in this report.
+
+The second summary below shows the results of the second linear model adjusted for clustering by `match_id`. Clustering does not change the coefficients, but it adjusts the standard errors and p-values. The same nine predictors remain significant (p < 0.05).
+
+```{r}
+# Model 4: Quasi-Poisson Regression
+qpois_1 = glm(goals ~ 
+                goals_conceded +
+                passes_attempted +
+                passes_accurate +
+                shots +
+                on_target_tagged +
+                pass_share_pct +
+                pass_accuracy_pct +
+                shots_per_100_passes +
+                shot_accuracy_pct +
+                opponent_shots +
+                opponent_passes +
+                opponent_pass_accuracy_pct +
+                league +
+                home, 
+              family = quasipoisson(link = "log"), train_pp)
+summary(qpois_1)
+
+coeftest(qpois_1, vcov = vcovCL, cluster = train_pp$match_id)
+```
+
+# Cross-Validation
+
+Grouped 5-fold cross-validation is run on the training set. Whole matches are assigned to folds, so both teams from a match always land in the same fold. The pre-processing steps (shift, Box-Cox, center, and scale) are re-fit inside each fold using only that fold's training matches, so nothing from the held-out matches influences the model.
+
+## Comparing Regression Methods
+
+The first comparison asks which type of regression predicts held-out matches best. The four candidates all use the full set of predictors: linear regression on goals, linear regression on log goals, Poisson regression, and quasi-Poisson regression. Every prediction is converted back to the goals scale before scoring, so the metrics are directly comparable. The share of negative predictions is also reported, because a model that predicts fewer than zero goals is not describing the data correctly.
+
+```{r cv-method-folds}
+set.seed(7284)
+
+method_match_ids <- unique(train$match_id)
+
+method_fold_assignments <- tibble(
+  match_id = sample(method_match_ids),
+  fold = rep(
+    1:5,
+    length.out = length(method_match_ids)
+  )
+)
+
+method_cv_data <- train |>
+  left_join(
+    method_fold_assignments,
+    by = "match_id"
+  )
+
+method_fold_summary <- method_cv_data |>
+  group_by(fold) |>
+  summarise(
+    Matches = n_distinct(match_id),
+    Observations = n(),
+    .groups = "drop"
+  )
+
+kable(
+  method_fold_summary,
+  caption = "Match-grouped cross-validation folds"
+)
+```
+
+The training dataset was successfully divided into five equally sized folds, each containing 292 unique matches and 584 team-level observations. Validation checks confirmed that all observations were assigned to a fold and that observations belonging to the same match remained together. This ensures that each cross-validation iteration uses approximately 80% of the training dataset for model fitting and 20% for validation without introducing overlap between matches.
+
+```{r cv-method-fold-checks}
+method_fold_validation <- method_cv_data |>
+  group_by(match_id) |>
+  summarise(
+    Number_of_Folds = n_distinct(fold),
+    .groups = "drop"
+  )
+
+stopifnot(
+  all(method_fold_validation$Number_of_Folds == 1),
+  !anyNA(method_cv_data$fold),
+  nrow(method_cv_data) == nrow(train)
+)
+```
+
+```{r cv-method-preprocess}
+method_preprocess_fold <- function(
+    analysis_data,
+    assessment_data,
+    predictors
+) {
+
+  numeric_vars <- predictors[
+    vapply(
+      analysis_data[predictors],
+      is.numeric,
+      logical(1)
+    )
+  ]
+
+  analysis_numeric <- analysis_data |>
+    dplyr::select(all_of(numeric_vars))
+
+  assessment_numeric <- assessment_data |>
+    dplyr::select(all_of(numeric_vars))
+
+  # Calculate shifts using fold training data only
+  shifts <- sapply(
+    analysis_numeric,
+    function(x) {
+      minimum <- min(x, na.rm = TRUE)
+
+      if (minimum <= 0) {
+        1 - minimum
+      } else {
+        0
+      }
+    }
+  )
+
+  # Apply the same shifts to both datasets
+  for (variable in numeric_vars) {
+
+    analysis_numeric[[variable]] <-
+      analysis_numeric[[variable]] +
+      shifts[[variable]]
+
+    assessment_numeric[[variable]] <-
+      assessment_numeric[[variable]] +
+      shifts[[variable]]
+  }
+
+  # Estimate preprocessing parameters
+  pp_fold <- caret::preProcess(
+    as.data.frame(analysis_numeric),
+    method = c(
+      "BoxCox",
+      "center",
+      "scale"
+    )
+  )
+
+  analysis_processed <- predict(
+    pp_fold,
+    as.data.frame(analysis_numeric)
+  )
+
+  assessment_processed <- predict(
+    pp_fold,
+    as.data.frame(assessment_numeric)
+  )
+
+  # Replace numeric predictors with processed values
+  analysis_data[numeric_vars] <-
+    analysis_processed[numeric_vars]
+
+  assessment_data[numeric_vars] <-
+    assessment_processed[numeric_vars]
+
+  stopifnot(
+    all(is.finite(as.matrix(
+      analysis_data[numeric_vars]
+    ))),
+    all(is.finite(as.matrix(
+      assessment_data[numeric_vars]
+    )))
+  )
+
+  list(
+    analysis = analysis_data,
+    assessment = assessment_data
+  )
+}
+```
+
+```{r cv-method-metrics-function}
+method_calculate_metrics <- function(actual, predicted) {
+
+  tibble(
+    RMSE = sqrt(
+      mean((actual - predicted)^2)
+    ),
+
+    MAE = mean(
+      abs(actual - predicted)
+    ),
+
+    R2 = 1 -
+      sum((actual - predicted)^2) /
+      sum((actual - mean(actual))^2),
+
+    Pct_Negative = mean(predicted < 0) * 100
+  )
+}
+```
+
+```{r cv-method-function}
+method_run_grouped_cv <- function(data, models) {
+
+  formulas <- lapply(models, formula)
+
+  predictors <- unique(
+    unlist(
+      lapply(
+        formulas,
+        function(f) {
+          attr(terms(f), "term.labels")
+        }
+      )
+    )
+  )
+
+  bind_rows(
+    lapply(sort(unique(data$fold)), function(k) {
+
+      analysis_data <- data |>
+        filter(fold != k)
+
+      assessment_data <- data |>
+        filter(fold == k)
+
+      stopifnot(
+        length(
+          intersect(
+            analysis_data$match_id,
+            assessment_data$match_id
+          )
+        ) == 0
+      )
+
+      processed <- method_preprocess_fold(
+        analysis_data,
+        assessment_data,
+        predictors
+      )
+
+      # The log-goals model needs its response created inside each fold
+      analysis_processed <- processed$analysis |>
+        mutate(log_goals_plus_one = log(goals + 1))
+
+      assessment_processed <- processed$assessment |>
+        mutate(log_goals_plus_one = log(goals + 1))
+
+      bind_rows(
+        lapply(names(models), function(model_name) {
+
+          original <- models[[model_name]]
+
+          if (inherits(original, "glm")) {
+
+            model <- glm(
+              formula = formula(original),
+              data = analysis_processed,
+              family = family(original)
+            )
+
+            predictions <- predict(
+              model,
+              newdata = assessment_processed,
+              type = "response"
+            )
+
+            stopifnot(model$converged)
+
+          } else {
+
+            model <- lm(
+              formula = formula(original),
+              data = analysis_processed
+            )
+
+            predictions <- predict(
+              model,
+              newdata = assessment_processed
+            )
+
+            # Convert log-goals predictions back to the goals scale
+            if (all.vars(formula(original))[1] == "log_goals_plus_one") {
+              predictions <- exp(predictions) - 1
+            }
+          }
+
+          stopifnot(all(is.finite(predictions)))
+
+          tibble(
+            Model = model_name,
+            Fold = k,
+            Match_ID = assessment_data$match_id,
+            Actual = assessment_data$goals,
+            Predicted = as.numeric(predictions)
+          )
+        })
+      )
+    })
+  )
+}
+```
+
+```{r cv-method-run}
+method_candidate_models <- list(
+  "Linear" = lm_1,
+  "Linear (Log Goals)" = lm_2,
+  "Poisson" = pois_1,
+  "Quasi-Poisson" = qpois_1
+)
+
+method_cv_predictions <- method_run_grouped_cv(
+  method_cv_data,
+  method_candidate_models
+)
+```
+
+```{r cv-method-fold-metrics}
+method_cv_fold_metrics <- method_cv_predictions |>
+  group_by(Model, Fold) |>
+  group_modify(
+    ~ method_calculate_metrics(
+      .x$Actual,
+      .x$Predicted
+    )
+  ) |>
+  ungroup()
+```
+
+The table below summarizes the results from 5-fold cross-validation of the four models, using the training set only, with folds grouped by `match_id` so that both observations from a match stay together. For the log-transformed model, predictions were converted back to the goals scale before calculating the metrics, so all four models can be compared fairly. The Poisson and Quasi-Poisson models performed equally well on RMSE, MAE, and R^2, and performed the best of the four models. This tie is expected, because the two models produce identical predictions and differ only in their standard errors. Based on the earlier discussion of underdispersion, the Poisson model's more conservative standard errors make it the better choice for judging which predictors are significant.
+
+```{r cv-method-summary}
+method_cv_summary <- method_cv_predictions |>
+  group_by(Model) |>
+  group_modify(
+    ~ method_calculate_metrics(
+      .x$Actual,
+      .x$Predicted
+    )
+  ) |>
+  ungroup()
+
+method_cv_variability <- method_cv_fold_metrics |>
+  group_by(Model) |>
+  summarise(
+    RMSE_SD = sd(RMSE),
+    MAE_SD = sd(MAE),
+    .groups = "drop"
+  )
+
+method_cv_summary <- method_cv_summary |>
+  left_join(
+    method_cv_variability,
+    by = "Model"
+  ) |>
+  arrange(RMSE)
+
+kable(
+  method_cv_summary,
+  digits = 3,
+  caption = "Grouped cross-validation performance by regression method"
+)
+```
+
+# Diagnostic Plots
+
+Before making a decision on which model to select, diagnostic plots are analyzed to ensure that there is nothing that needs to be accounted for in the residuals. The below sets of four plots show the residual plots, Q-Q plot, and leverage plots for each of the four models.
+
+The diagonal stripes in the residual plots are expected, since goals are whole numbers. The linear model on raw goals predicts negative goals for some observations, and its residuals spread out as predicted goals increase, which suggests it does not fit count data well. The negative predicted values in the log-transformed, Poisson, and Quasi-Poisson plots are on the log scale, so they do not imply negative goals. For example, a predicted value of -1 corresponds to about 0.37 expected goals once converted back. The raw linear model is different, since its predictions are in goals and can fall below zero.
+
+Log-transforming goals evens out the spread somewhat, but the residuals depart from normality. The Poisson and Quasi-Poisson models show a steadier spread across predicted values, which supports their use for count data. Their residuals are slightly smaller than expected at the high end, consistent with the underdispersion noted earlier. The two models produce nearly identical plots, as expected. No observations exceed Cook's distance, so no single match has undue influence on any model, though observation 1431 has relatively high leverage in all four.
+
+Overall, the residual plots for the Poisson and Quasi-Poisson models show no patterns that raise concern. The spread is steady across predicted values, no observations exceed Cook's distance, and the mild underdispersion is already accounted for. The weaknesses seen in the two linear models are consistent with the cross-validation results, where they performed worse. The Poisson model is therefore appropriate to carry forward.
+
+```{r diag-plots1}
+#| fig-cap: "Diagnostic Plots for Linear Model #1"
+
+par(mfrow = c(2, 2))
+plot(lm_1)
+```
+
+```{r diag-plots3}
+#| fig-cap: "Diagnostic Plots for Linear Model #2"
+
+par(mfrow = c(2, 2))
+plot(lm_2)
+```
+
+```{r diag-plots5}
+#| fig-cap: "Diagnostic Plots for Poisson Model #1"
+
+par(mfrow = c(2, 2))
+plot(pois_1)
+```
+
+```{r diag-plots7}
+#| fig-cap: "Diagnostic Plots for Quasi-Poisson Model #1"
+
+par(mfrow = c(2, 2))
+plot(qpois_1)
+```
+
+# Final Model Selection
+
+Among the Poisson-family models, Model 3 (standard Poisson regression) and Model 4 (Quasi-Poisson regression) had the lowest CV error, with an RMSE of 0.977 compared with 0.994 and 0.999 for the linear and linear with log-transformed goals models, respectively. The Quasi-Poisson version made identical predictions, because it estimates the same coefficients. The only difference is that it rescales the standard errors using the dispersion estimate. Here, that estimate is about 0.69, below the value of 1 that Poisson assumes, which means goal totals vary slightly less than a Poisson model expects. Quasi-Poisson responds by shrinking the standard errors, which would make several variables look more significant. Since the standard Poisson standard errors are larger, they give the more cautious reading, so Model 3 is selected.
+
+## Introduction
+
+Following the initial feature engineering and regression modeling analyses, this section focuses on evaluating multicollinearity, refining predictor selection, and assessing the incremental value of engineered soccer performance metrics.
+
+The initial modeling analysis compared ordinary least squares, log-linear, Poisson, and quasi-Poisson regression models, both with and without opponent statistics. Poisson regression was preliminarily selected due to its suitability for count data, competitive predictive performance, and ability to avoid negative goal predictions.
+
+However, several predictors are derived from related passing and shooting statistics, which may introduce multicollinearity and affect the interpretation of individual regression coefficients.
+
+This analysis uses Variance Inflation Factors (VIF), reduced model comparisons, and progressively expanded baseline models to investigate:
+
+- Whether multicollinearity affects the stability and interpretability of regression coefficients.
+
+- Which predictors should be retained or removed to develop a more parsimonious model.
+
+- Whether engineered attacking efficiency metrics provide additional explanatory value beyond traditional soccer statistics.
+
+- Whether additional contextual variables improve model performance.
+
+The overall objective is to refine the preliminary Poisson regression model and establish a statistically defensible final model that directly addresses the project's research questions.
+
+# Multicollinearity Analysis
+
+## Reference Poisson Models
+
+```{r}
+pois_full <- pois_1
+
+summary(pois_full)
+```
+
+```{r}
+pois_no_opponent <- glm(
+  goals ~ home +
+    goals_conceded +
+    passes_attempted +
+    passes_accurate +
+    shots +
+    on_target_tagged +
+    pass_share_pct +
+    pass_accuracy_pct +
+    shots_per_100_passes +
+    shot_accuracy_pct,
+  family = poisson(link = "log"),
+  data = train_pp
+)
+
+summary(pois_no_opponent)
+```
+
+```{r}
+reference_summary <- tibble(
+  Model = c(
+    "Poisson with opponent statistics",
+    "Poisson without opponent statistics"
+  ),
+  Observations = c(
+    nobs(pois_full),
+    nobs(pois_no_opponent)
+  ),
+  AIC = c(
+    AIC(pois_full),
+    AIC(pois_no_opponent)
+  ),
+  Residual_Deviance = c(
+    deviance(pois_full),
+    deviance(pois_no_opponent)
+  )
+)
+
+kable(reference_summary, digits = 3)
+```
+
+> The two Poisson regression models from the initial modeling analysis are reproduced as reference models. These models allow multicollinearity to be evaluated both with and without opponent statistics, providing a starting point for subsequent predictor selection and model refinement.
+
+## Variance Inflation Factor (VIF)
+
+```{r}
+vif_full <- car::vif(pois_full)
+
+vif_no_opponent <- car::vif(
+  pois_no_opponent
+)
+
+vif_full
+vif_no_opponent
+```
+
+# 
+
+```{r}
+vif_comparison <- full_join(
+  tibble(
+    Predictor = row.names(vif_full),
+    VIF_With_Opponent = vif_full[, "GVIF"]
+  ),
+  tibble(
+    Predictor = names(vif_no_opponent),
+    VIF_Without_Opponent = as.numeric(vif_no_opponent)
+  ),
+  by = "Predictor"
+) |>
+  arrange(desc(VIF_With_Opponent))
+
+kable(
+  vif_comparison,
+  digits = 2,
+  caption = "VIF comparison of reference Poisson models"
+)
+```
+
+The VIF analysis reveals substantial multicollinearity in both reference Poisson regression models. Passes attempted and passes accurate exhibit the highest VIF values, exceeding 13,000 in both models, while pass accuracy also demonstrates considerable variance inflation. These results are consistent with the mathematical relationships among the passing statistics.
+
+Removing opponent statistics substantially reduces the VIF for pass share from 416.43 to 5.97. However, severe multicollinearity remains among several passing and shooting predictors, indicating that removing opponent statistics alone is insufficient to address predictor redundancy.
+
+The presence of high multicollinearity may also help explain the changes in coefficient magnitude, direction, and statistical significance observed between the two reference models. I think further predictor selection is necessary to improve model interpretability and coefficient stability while maintaining satisfactory predictive performance.
+
+## Visualization of Multicollinearity
+
+```{r}
+vif_long <- vif_comparison |>
+  pivot_longer(
+    cols = starts_with("VIF_"),
+    names_to = "Model",
+    values_to = "VIF"
+  ) |>
+  filter(!is.na(VIF)) |>
+  mutate(
+    Model = case_when(
+      Model == "VIF_With_Opponent" ~
+        "With Opponent Statistics",
+      TRUE ~ "Without Opponent Statistics"
+    )
+  )
+
+ggplot(
+  vif_long,
+  aes(
+    x = reorder(Predictor, VIF, FUN = max),
+    y = VIF,
+    color = Model
+  )
+) +
+  geom_point(
+    position = position_dodge(width = 0.5),
+    size = 3
+  ) +
+  geom_hline(
+    yintercept = 5,
+    linetype = "dashed",
+    color = "orange"
+  ) +
+  geom_hline(
+    yintercept = 10,
+    linetype = "dashed",
+    color = "red"
+  ) +
+  scale_y_log10(
+    breaks = c(1, 5, 10, 100, 1000, 10000),
+    labels = scales::label_comma()
+  ) +
+  coord_flip() +
+  labs(
+    title = "Multicollinearity in Reference Poisson Models",
+    subtitle = "Dashed lines indicate VIF thresholds of 5 and 10",
+    x = NULL,
+    y = "Variance Inflation Factor (Log Scale)",
+    color = "Model"
+  ) +
+  scale_color_manual(
+    values = c("#3a86d4", "#80B8A2")
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## Predictor Correlation Analysis
+
+```{r}
+correlation_data <- train_pp |>
+  dplyr::select(
+    where(is.numeric),
+    -goals,
+    -match_id
+  )
+
+predictor_cor <- cor(
+  correlation_data,
+  method = "pearson"
+)
+
+high_correlations <- as.data.frame(
+  as.table(predictor_cor)
+) |>
+  rename(
+    Predictor_1 = Var1,
+    Predictor_2 = Var2,
+    Correlation = Freq
+  ) |>
+  filter(
+    as.character(Predictor_1) <
+      as.character(Predictor_2),
+    abs(Correlation) >= 0.80
+  ) |>
+  arrange(desc(abs(Correlation)))
+
+kable(
+  high_correlations,
+  digits = 3,
+  caption = "Highly correlated transformed predictors"
+)
+```
+
+The Pearson correlation analysis of the transformed training predictors further supports the VIF findings. Passes attempted and passes accurate exhibit an exceptionally strong positive correlation of 0.994, confirming substantial redundancy between these variables. Pass share is also strongly correlated with both team passes attempted (0.891) and opponent passes (−0.891), reflecting its derivation from the passing activity of both teams.
+
+Although the strongest pairwise correlations are concentrated among passing statistics, the elevated VIF values for shooting predictors suggest that multicollinearity also arises from relationships involving multiple variables. These findings demonstrate the importance of evaluating both pairwise correlations and variance inflation when selecting predictors for the regression models.
+
+# Predictor Selection and Model Refinement
+
+## Predictor Selection Strategy
+
+Based on the multicollinearity analysis, a structured predictor selection approach is implemented to reduce redundancy while preserving variables relevant to the research questions. Rather than relying exclusively on VIF thresholds or statistical significance, predictor selection considers mathematical relationships, domain relevance, model interpretability, and predictive performance.
+
+Particular attention is given to retaining pass share as a proxy for possession, as well as evaluating the contribution of engineered attacking efficiency metrics. Reduced Poisson regression models are developed progressively to assess how removing overlapping predictors affects multicollinearity, coefficient stability, and model performance.
+
+## Reduced Model Development
+
+```{r}
+pois_reduced_1 <- update(
+  pois_no_opponent,
+  . ~ . - passes_accurate
+)
+
+summary(pois_reduced_1)
+
+car::vif(pois_reduced_1)
+```
+
+Removing accurate passes made a huge difference in the VIF values for the passing statistics. The VIF for passes attempted dropped from 13,363.51 to 45.94, while pass accuracy dropped from 609.06 to 3.63. This makes sense since pass accuracy is calculated using accurate passes and passes attempted. The AIC also decreased slightly, suggesting that removing accurate passes reduced redundancy without hurting the overall model fit. However, there is still considerable overlap among some of the remaining predictors.
+
+### 
+
+```{r}
+pois_reduced_2 <- update(
+  pois_reduced_1,
+  . ~ . - passes_attempted
+)
+
+summary(pois_reduced_2)
+
+car::vif(pois_reduced_2)
+```
+
+Removing passes attempted further reduced multicollinearity while allowing us to keep pass share and pass accuracy, which are more relevant to our research questions. The maximum VIF dropped from 73.47 to 31.98, with very little change in model fit. At this point, most of the remaining multicollinearity appears to come from the shooting statistics.
+
+### 
+
+```{r}
+pois_reduced_3a <- update(
+  pois_reduced_2,
+  . ~ . - on_target_tagged
+)
+
+summary(pois_reduced_3a)
+
+car::vif(pois_reduced_3a)
+```
+
+Since shot accuracy is calculated using shots and tagged shots on target, we wanted to see what would happen if we removed tagged shots on target and kept shot accuracy instead. This brought the VIF for shot accuracy down from 13.75 to 1.07. Interestingly, the coefficient for total shots also changed from negative to positive, although it was no longer statistically significant. The model's AIC increased, suggesting that removing tagged shots on target may have resulted in some loss of useful information.
+
+```{r}
+pois_reduced_3b <- update(
+  pois_reduced_2,
+  . ~ . - shot_accuracy_pct
+)
+
+summary(pois_reduced_3b)
+
+car::vif(pois_reduced_3b)
+```
+
+As an alternative, we removed shot accuracy instead of tagged shots on target. This also helped reduce multicollinearity, bringing the VIF for tagged shots on target down to 2.16. Compared to Model 3A, this model had a lower AIC and explained slightly more deviance, suggesting that keeping tagged shots on target may provide a better fit. However, total shots and shots per 100 passes still have relatively high VIF values.
+
+```{r}
+pois_reduced_4a <- update(
+  pois_reduced_3a,
+  . ~ . - shots
+)
+
+summary(pois_reduced_4a)
+
+car::vif(pois_reduced_4a)
+```
+
+Removing total shots made a big difference in the remaining VIF values, with all predictors now below 2.1. The AIC also decreased slightly compared to Model 3A, suggesting that total shots may not be adding much information when shots per 100 passes and shot accuracy are already included. Interestingly, pass share also became statistically significant in this model.
+
+```{r}
+pois_reduced_4b <- update(
+  pois_reduced_3b,
+  . ~ . - shots
+)
+
+summary(pois_reduced_4b)
+
+car::vif(pois_reduced_4b)
+```
+
+Removing total shots from Model 3B also brought all VIF values well below 5. However, the AIC increased, and both pass share and shots per 100 passes changed from positive to negative coefficients. This suggests that removing total shots changes how the model captures the relationships between the remaining predictors and goal scoring.
+
+```{r}
+pois_reduced_4c <- update(
+  pois_reduced_3a,
+  . ~ . - shots_per_100_passes
+)
+
+summary(pois_reduced_4c)
+
+car::vif(pois_reduced_4c)
+```
+
+Removing shots per 100 passes reduced multicollinearity while keeping total shots and shot accuracy in the model. Total shots became statistically significant and had a positive coefficient, which is more in line with what we might expect. However, the increase in AIC suggests that removing shots per 100 passes resulted in some loss of model fit.
+
+```{r}
+pois_reduced_4d <- update(
+  pois_reduced_3b,
+  . ~ . - shots_per_100_passes
+)
+
+summary(pois_reduced_4d)
+
+car::vif(pois_reduced_4d)
+```
+
+This model also achieved low VIF values while keeping the more traditional shooting statistics. It had the lowest AIC of the four newest reduced models. Although total shots still had a negative coefficient, this could be because the model is holding tagged shots on target constant, meaning that additional shots do not necessarily represent more accurate attempts.
+
+## Comparison of Reduced Model Multicollinearity
+
+```{r}
+candidate_models <- list(
+  "Reference" = pois_no_opponent,
+  "Reduced 1" = pois_reduced_1,
+  "Reduced 2" = pois_reduced_2,
+  "Reduced 3A" = pois_reduced_3a,
+  "Reduced 3B" = pois_reduced_3b,
+  "Reduced 4A" = pois_reduced_4a,
+  "Reduced 4B" = pois_reduced_4b,
+  "Reduced 4C" = pois_reduced_4c,
+  "Reduced 4D" = pois_reduced_4d
+)
+```
+
+# 
+
+```{r}
+vif_summary <- bind_rows(
+  lapply(names(candidate_models), function(model_name) {
+
+    model <- candidate_models[[model_name]]
+    vif_values <- car::vif(model)
+
+    tibble(
+      Model = model_name,
+      Predictors = length(vif_values),
+      Mean_VIF = mean(vif_values),
+      Median_VIF = median(vif_values),
+      Max_VIF = max(vif_values),
+      VIF_Above_5 = sum(vif_values > 5),
+      VIF_Above_10 = sum(vif_values > 10)
+    )
+  })
+)
+
+kable(
+  vif_summary,
+  digits = 2,
+  caption = "Multicollinearity comparison across reduced models"
+)
+```
+
+Overall, removing overlapping predictors made a substantial difference in multicollinearity. The reference model had seven predictors with VIF values above 10, compared to only two in Models 3A and 3B. Most of the initial improvement came from removing redundant passing statistics and separating the closely related shooting metrics.
+
+Further simplifying the shooting statistics in Models 4A through 4D reduced all remaining VIF values below 3. Model 4A had the lowest mean and maximum VIF, although all four models demonstrated relatively low multicollinearity. These results suggest that we can substantially reduce predictor redundancy while retaining variables relevant to our research questions.
+
+```{r}
+reduced_vif_details <- bind_rows(
+  lapply(names(candidate_models), function(model_name) {
+
+    vif_values <- car::vif(
+      candidate_models[[model_name]]
+    )
+
+    tibble(
+      Model = model_name,
+      Predictor = names(vif_values),
+      VIF = as.numeric(vif_values)
+    )
+  })
+)
+
+reduced_vif_table <- reduced_vif_details |>
+  pivot_wider(
+    names_from = Model,
+    values_from = VIF
+  ) |>
+  arrange(desc(Reference))
+
+kable(
+  reduced_vif_table,
+  digits = 2,
+  caption = "Predictor-level VIF across reduced models"
+)
+```
+
+## Reduced Model Fit Comparison
+
+```{r}
+reduced_model_fit <- bind_rows(
+  lapply(names(candidate_models), function(model_name) {
+
+    model <- candidate_models[[model_name]]
+
+    tibble(
+      Model = model_name,
+      Predictors = length(coef(model)) - 1,
+      AIC = AIC(model),
+      BIC = BIC(model),
+      Residual_Deviance = deviance(model),
+      Deviance_Explained = 1 -
+        deviance(model) / model$null.deviance,
+      Training_RMSE = sqrt(
+        mean(
+          (train_pp$goals - fitted(model))^2
+        )
+      )
+    )
+  })
+)
+
+kable(
+  reduced_model_fit,
+  digits = 3,
+  col.names = c(
+    "Model",
+    "Predictors",
+    "AIC",
+    "BIC",
+    "Residual Dev.",
+    "Dev. Explained",
+    "Train RMSE"
+  ),
+  caption = "Training fit comparison of reduced Poisson models"
+)
+```
+
+Despite removing several predictors, the reduced models still explain roughly the same proportion of deviance as the reference model. Reduced Model 1 has the lowest AIC, while Reduced Model 3B has the lowest BIC, which penalizes model complexity more heavily. However, both models still contain predictors with relatively high VIF values.
+
+Models 4A through 4D provide a different balance between model fit and multicollinearity. Although their AIC values are higher, they achieve substantially lower VIF values with relatively small increases in training RMSE. Model 4D performs particularly well among these four models, explaining 35.3% of the deviance compared to 36.1% in the reference model while using four fewer predictors.
+
+Model 4A is also worth considering because it has the lowest overall VIF values and retains both engineered attacking efficiency metrics. These results suggest that simpler models may provide comparable training accuracy while improving interpretability. Further evaluation is needed to determine whether this performance carries over to unseen data.
+
+### **Coefficient Stability and Key Observations**
+
+One interesting finding was that pass accuracy was not statistically significant in the reference model but became significant after removing accurate passes. It also remained positive and statistically significant across all the reduced models, although the size of its coefficient varied. This shows how including closely related predictors can make it difficult to understand their individual relationships with goal scoring. It also suggests that pass accuracy may be more informative than the original model indicated.
+
+Another interesting finding was that the direction of the relationship between pass share and goal scoring changed depending on which shooting statistics were included. This pattern remained even in models with relatively low VIF values, suggesting that multicollinearity alone may not explain these differences. Instead, the relationship between possession and goal scoring may depend on how attacking activity and efficiency are represented in the model.
+
+The shooting statistics also showed some interesting patterns. Tagged shots on target and shot accuracy consistently had positive and statistically significant coefficients whenever they were included. Total shots, however, generally had a negative coefficient when tagged shots on target was included. This may reflect differences in shooting efficiency, since taking additional shots while holding tagged shots on target constant does not necessarily represent more effective attacking opportunities.
+
+Home advantage was another relatively consistent predictor, maintaining a positive and statistically significant coefficient across all model specifications. Goals conceded, on the other hand, was not statistically significant at the 5% level in any of the models.
+
+Overall, these findings suggest that shooting accuracy, attacking efficiency, and passing effectiveness may provide more consistent information about goal scoring than pass share alone. They also highlight the importance of considering predictor relationships and model specification when interpreting regression coefficients.
+
+### **Reduced Model Performance Evaulation**
+
+Although the reduced models demonstrated relatively similar training performance, additional evaluation is needed to determine whether this performance generalizes to unseen observations. Five-fold cross-validation is performed using the training dataset to compare the predictive performance of the candidate Poisson regression models.
+
+Since each soccer match contributes two team-level observations, cross-validation folds are grouped by match ID to ensure that observations from the same match remain together. Preprocessing is performed independently within each fold to prevent information from the validation observations from influencing model training.
+
+```{r}
+set.seed(7284)
+
+cv_match_ids <- unique(train$match_id)
+
+fold_assignments <- tibble(
+  match_id = sample(cv_match_ids),
+  fold = rep(
+    1:5,
+    length.out = length(cv_match_ids)
+  )
+)
+
+cv_data <- train |>
+  left_join(
+    fold_assignments,
+    by = "match_id"
+  )
+
+fold_summary <- cv_data |>
+  group_by(fold) |>
+  summarise(
+    Matches = n_distinct(match_id),
+    Observations = n(),
+    .groups = "drop"
+  )
+
+kable(
+  fold_summary,
+  caption = "Match-grouped cross-validation folds"
+)
+```
+
+The training dataset was successfully divided into five equally sized folds, each containing 292 unique matches and 584 team-level observations. Validation checks confirmed that all observations were assigned to a fold and that observations belonging to the same match remained together. This ensures that each cross-validation iteration uses approximately 80% of the training dataset for model fitting and 20% for validation without introducing overlap between matches.
+
+```{r}
+fold_validation <- cv_data |>
+  group_by(match_id) |>
+  summarise(
+    Number_of_Folds = n_distinct(fold),
+    .groups = "drop"
+  )
+
+stopifnot(
+  all(fold_validation$Number_of_Folds == 1),
+  !anyNA(cv_data$fold),
+  nrow(cv_data) == nrow(train)
+)
+```
+
+# 
+
+```{r}
+preprocess_fold <- function(
+    analysis_data,
+    assessment_data,
+    predictors
+) {
+
+  numeric_vars <- predictors[
+    vapply(
+      analysis_data[predictors],
+      is.numeric,
+      logical(1)
+    )
+  ]
+
+  analysis_numeric <- analysis_data |>
+    select(all_of(numeric_vars))
+
+  assessment_numeric <- assessment_data |>
+    select(all_of(numeric_vars))
+
+  # Calculate shifts using fold training data only
+  shifts <- sapply(
+    analysis_numeric,
+    function(x) {
+      minimum <- min(x, na.rm = TRUE)
+
+      if (minimum <= 0) {
+        1 - minimum
+      } else {
+        0
+      }
+    }
+  )
+
+  # Apply the same shifts to both datasets
+  for (variable in numeric_vars) {
+
+    analysis_numeric[[variable]] <-
+      analysis_numeric[[variable]] +
+      shifts[[variable]]
+
+    assessment_numeric[[variable]] <-
+      assessment_numeric[[variable]] +
+      shifts[[variable]]
+  }
+
+  # Estimate preprocessing parameters
+  pp_fold <- caret::preProcess(
+    as.data.frame(analysis_numeric),
+    method = c(
+      "BoxCox",
+      "center",
+      "scale"
+    )
+  )
+
+  analysis_processed <- predict(
+    pp_fold,
+    as.data.frame(analysis_numeric)
+  )
+
+  assessment_processed <- predict(
+    pp_fold,
+    as.data.frame(assessment_numeric)
+  )
+
+  # Replace numeric predictors with processed values
+  analysis_data[numeric_vars] <-
+    analysis_processed[numeric_vars]
+
+  assessment_data[numeric_vars] <-
+    assessment_processed[numeric_vars]
+
+  stopifnot(
+    all(is.finite(as.matrix(
+      analysis_data[numeric_vars]
+    ))),
+    all(is.finite(as.matrix(
+      assessment_data[numeric_vars]
+    )))
+  )
+
+  list(
+    analysis = analysis_data,
+    assessment = assessment_data
+  )
+}
+```
+
+```{r}
+calculate_metrics <- function(actual, predicted) {
+
+  predicted_safe <- pmax(predicted, 1e-10)
+
+  poisson_component <- predicted_safe - actual
+
+  positive <- actual > 0
+
+  poisson_component[positive] <-
+    poisson_component[positive] +
+    actual[positive] *
+    log(
+      actual[positive] /
+      predicted_safe[positive]
+    )
+
+  tibble(
+    RMSE = sqrt(
+      mean((actual - predicted)^2)
+    ),
+
+    MAE = mean(
+      abs(actual - predicted)
+    ),
+
+    R2 = 1 -
+      sum((actual - predicted)^2) /
+      sum((actual - mean(actual))^2),
+
+    Mean_Poisson_Deviance =
+      2 * mean(poisson_component)
+  )
+}
+```
+
+```{r}
+run_grouped_cv <- function(data, formulas) {
+
+  predictors <- unique(
+    unlist(
+      lapply(
+        formulas,
+        function(f) {
+          all.vars(delete.response(terms(f)))
+        }
+      )
+    )
+  )
+
+  bind_rows(
+    lapply(sort(unique(data$fold)), function(k) {
+
+      analysis_data <- data |>
+        filter(fold != k)
+
+      assessment_data <- data |>
+        filter(fold == k)
+
+      stopifnot(
+        length(
+          intersect(
+            analysis_data$match_id,
+            assessment_data$match_id
+          )
+        ) == 0
+      )
+
+      processed <- preprocess_fold(
+        analysis_data,
+        assessment_data,
+        predictors
+      )
+
+      bind_rows(
+        lapply(names(formulas), function(model_name) {
+
+          model <- glm(
+            formula = formulas[[model_name]],
+            data = processed$analysis,
+            family = poisson(link = "log")
+          )
+
+          predictions <- predict(
+            model,
+            newdata = processed$assessment,
+            type = "response"
+          )
+
+          stopifnot(
+            model$converged,
+            all(is.finite(predictions))
+          )
+
+          tibble(
+            Model = model_name,
+            Fold = k,
+            Match_ID = assessment_data$match_id,
+            Actual = assessment_data$goals,
+            Predicted = as.numeric(predictions)
+          )
+        })
+      )
+    })
+  )
+}
+```
+
+```{r}
+candidate_formulas <- lapply(
+  candidate_models,
+  formula
+)
+
+cv_predictions <- run_grouped_cv(
+  cv_data,
+  candidate_formulas
+)
+```
+
+```{r}
+cv_fold_metrics <- cv_predictions |>
+  group_by(Model, Fold) |>
+  group_modify(
+    ~ calculate_metrics(
+      .x$Actual,
+      .x$Predicted
+    )
+  ) |>
+  ungroup()
+
+```
+
+```{r}
+cv_summary <- cv_predictions |>
+  group_by(Model) |>
+  group_modify(
+    ~ calculate_metrics(
+      .x$Actual,
+      .x$Predicted
+    )
+  ) |>
+  ungroup()
+
+cv_variability <- cv_fold_metrics |>
+  group_by(Model) |>
+  summarise(
+    RMSE_SD = sd(RMSE),
+    MAE_SD = sd(MAE),
+    .groups = "drop"
+  )
+
+cv_summary <- cv_summary |>
+  left_join(
+    cv_variability,
+    by = "Model"
+  ) |>
+  arrange(RMSE)
+
+kable(
+  cv_summary,
+  digits = 3,
+  caption = "Grouped cross-validation performance"
+)
+```
+
+The cross-validation results indicate that all nine candidate models demonstrate relatively similar predictive performance, with RMSE values ranging from 0.979 to 0.996. Although the reference model achieves the lowest RMSE, MAE, and mean Poisson deviance, the differences between the reference and reduced models are relatively small.
+
+Reduced Models 4D and 4A are particularly promising, achieving cross-validation RMSE values of 0.986 and 0.988, respectively. These values represent increases of less than 1% relative to the reference model, suggesting that removing overlapping predictors results in only a small reduction in predictive performance.
+
+The results provide further support for considering simpler model specifications that reduce multicollinearity while maintaining comparable predictive accuracy.
+
+```{r}
+ggplot(
+  cv_fold_metrics,
+  aes(
+    x = reorder(Model, RMSE, FUN = median),
+    y = RMSE
+  )
+) +
+  geom_boxplot(
+    fill = "steelblue",
+    alpha = 0.5
+  ) +
+  geom_jitter(
+    width = 0.08,
+    size = 2,
+    alpha = 0.8
+  ) +
+  coord_flip() +
+  labs(
+    title = "Cross-Validation RMSE Across Models",
+    subtitle = "Five-fold cross-validation grouped by match ID",
+    x = "Model",
+    y = "Validation RMSE"
+  ) +
+  theme_minimal()
+```
+
+The distribution of validation RMSE across the five folds shows considerable overlap among the candidate models, further highlighting the relatively small differences in predictive performance. Reduced Model 4A exhibits the lowest observed RMSE standard deviation of 0.044, suggesting relatively consistent performance across the validation folds.
+
+Although the reference model achieves the lowest overall RMSE, the similar distributions observed across the reduced models suggest that simpler model specifications remain viable alternatives. These results should be considered alongside multicollinearity and model complexity rather than relying solely on predictive accuracy.
+
+```{r}
+combined_model_comparison <- reduced_model_fit |>
+  left_join(
+    vif_summary |>
+      select(
+        Model,
+        Mean_VIF,
+        Max_VIF,
+        VIF_Above_5
+      ),
+    by = "Model"
+  ) |>
+  left_join(
+    cv_summary |>
+      rename(
+        CV_RMSE = RMSE,
+        CV_MAE = MAE,
+        CV_R2 = R2,
+        CV_Poisson_Deviance =
+          Mean_Poisson_Deviance
+      ),
+    by = "Model"
+  ) |>
+  select(
+    Model,
+    Predictors,
+    AIC,
+    BIC,
+    Deviance_Explained,
+    Max_VIF,
+    Training_RMSE,
+    CV_RMSE,
+    CV_MAE,
+    CV_R2,
+    CV_Poisson_Deviance,
+    RMSE_SD
+  ) |>
+  arrange(CV_RMSE)
+
+kable(
+  combined_model_comparison,
+  digits = 3,
+  col.names = c(
+    "Model",
+    "Predictors",
+    "AIC",
+    "BIC",
+    "Deviance Explained",
+    "Max VIF",
+    "Training RMSE",
+    "CV RMSE",
+    "CV MAE",
+    "CV R²",
+    "CV Poisson Deviance",
+    "RMSE SD"
+  ),
+  caption = "Overall comparison of candidate Poisson models"
+)
+```
+
+### Key Observations and Preliminary Model Recommendations
+
+The combined evaluation of model fit, multicollinearity, and cross-validation performance highlights an important trade-off between predictive accuracy and model interpretability.
+
+Although the reference model achieves the lowest cross-validation RMSE of 0.979, it also exhibits severe multicollinearity, with a maximum VIF of approximately 18,493. Reduced Models 1, 2, and 3B maintain similar predictive performance and achieve competitive information criterion values, but substantial multicollinearity remains.
+
+Reduced Models 4A and 4D provide a more favorable balance between predictive performance and interpretability. Both models contain six predictors, representing a 40% reduction in the number of predictors relative to the reference model, while maintaining maximum VIF values below 3. Their cross-validation RMSE values remain within 1% of the reference model.
+
+Reduced Model 4D achieves the strongest predictive performance among the models with low multicollinearity, while Reduced Model 4A demonstrates the lowest maximum VIF and the lowest observed variability in cross-validation RMSE.
+
+Given the project's emphasis on understanding the relationships between soccer statistics and goal scoring, Models 4A and 4D are identified as promising candidates for further evaluation. Model 3B may also serve as a useful performance benchmark, although its remaining multicollinearity limits its suitability for coefficient interpretation.
+
+Further analysis will compare the contribution of traditional and engineered features and assess the sensitivity of these models to contextual predictor selection before a final model is recommended.
+
+### Traditional vs Engineered Feature Comparison
+
+To further evaluate the contribution of the engineered features, additional Poisson regression models are developed using different combinations of traditional and engineered soccer statistics. A passing-only model is first established as a baseline, followed by models incorporating traditional shooting statistics, engineered attacking efficiency metrics, and combinations of both.
+
+This comparison allows us to evaluate whether shooting-related variables provide additional explanatory and predictive value beyond passing statistics, as well as whether the engineered features offer improvements over more traditional measures of attacking performance.
+
+```{r}
+feature_formulas <- list(
+
+  "Passing Baseline" =
+    goals ~ home +
+    goals_conceded +
+    pass_share_pct +
+    pass_accuracy_pct,
+
+  "Traditional Shots" =
+    goals ~ home +
+    goals_conceded +
+    pass_share_pct +
+    pass_accuracy_pct +
+    shots,
+
+  "Traditional Shooting" =
+    goals ~ home +
+    goals_conceded +
+    pass_share_pct +
+    pass_accuracy_pct +
+    shots +
+    on_target_tagged,
+
+  "Engineered Shooting" =
+    goals ~ home +
+    goals_conceded +
+    pass_share_pct +
+    pass_accuracy_pct +
+    shots_per_100_passes +
+    shot_accuracy_pct,
+
+  "Mixed A" =
+    goals ~ home +
+    goals_conceded +
+    pass_share_pct +
+    pass_accuracy_pct +
+    shots +
+    shot_accuracy_pct,
+
+  "Mixed B" =
+    goals ~ home +
+    goals_conceded +
+    pass_share_pct +
+    pass_accuracy_pct +
+    on_target_tagged +
+    shots_per_100_passes
+)
+```
+
+```{r}
+feature_models <- lapply(
+  feature_formulas,
+  function(f) {
+    glm(
+      formula = f,
+      data = train_pp,
+      family = poisson(link = "log")
+    )
+  }
+)
+```
+
+```{r}
+feature_fit <- bind_rows(
+  lapply(names(feature_models), function(model_name) {
+
+    model <- feature_models[[model_name]]
+
+    tibble(
+      Model = model_name,
+
+      Predictors = length(coef(model)) - 1,
+
+      AIC = AIC(model),
+
+      BIC = BIC(model),
+
+      Deviance_Explained =
+        1 - deviance(model) /
+        model$null.deviance,
+
+      Max_VIF = max(car::vif(model)),
+
+      Training_RMSE = sqrt(
+        mean(
+          (train_pp$goals - fitted(model))^2
+        )
+      )
+    )
+  })
+)
+
+kable(
+  feature_fit,
+  digits = 3,
+  caption = "Training fit by feature representation"
+)
+```
+
+```{r}
+feature_cv_predictions <- run_grouped_cv(
+  cv_data,
+  feature_formulas
+)
+
+feature_cv_summary <- feature_cv_predictions |>
+  group_by(Model) |>
+  group_modify(
+    ~ calculate_metrics(
+      .x$Actual,
+      .x$Predicted
+    )
+  ) |>
+  ungroup() |>
+  rename(
+    CV_RMSE = RMSE,
+    CV_MAE = MAE,
+    CV_R2 = R2,
+    CV_Poisson_Deviance =
+      Mean_Poisson_Deviance
+  )
+
+feature_comparison <- feature_fit |>
+  left_join(
+    feature_cv_summary,
+    by = "Model"
+  )
+
+kable(
+  feature_comparison,
+  digits = 3,
+  caption = "Traditional and engineered feature comparison"
+)
+```
+
+```{r}
+baseline_rmse <- feature_comparison |>
+  filter(Model == "Passing Baseline") |>
+  pull(CV_RMSE)
+
+baseline_deviance <- feature_comparison |>
+  filter(Model == "Passing Baseline") |>
+  pull(CV_Poisson_Deviance)
+
+feature_improvement <- feature_comparison |>
+  mutate(
+    RMSE_Improvement_Pct =
+      100 * (
+        baseline_rmse - CV_RMSE
+      ) / baseline_rmse,
+
+    Poisson_Deviance_Improvement_Pct =
+      100 * (
+        baseline_deviance -
+        CV_Poisson_Deviance
+      ) / baseline_deviance
+  ) |>
+  select(
+    Model,
+    CV_RMSE,
+    RMSE_Improvement_Pct,
+    CV_Poisson_Deviance,
+    Poisson_Deviance_Improvement_Pct
+  )
+
+kable(
+  feature_improvement,
+  digits = 3,
+  caption = "Performance improvement over passing baseline"
+)
+```
+
+```{r}
+ggplot(
+  feature_improvement,
+  aes(
+    x = reorder(
+      Model,
+      RMSE_Improvement_Pct
+    ),
+    y = RMSE_Improvement_Pct
+  )
+) +
+  geom_col(
+    fill = "steelblue",
+    width = 0.65
+  ) +
+  geom_text(
+    aes(
+      label = paste0(
+        round(RMSE_Improvement_Pct, 1),
+        "%"
+      )
+    ),
+    hjust = -0.15
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(
+      mult = c(0.1, 0.2)
+    )
+  ) +
+  labs(
+    title = "Contribution of Shooting Statistics",
+    subtitle = "Cross-validation RMSE improvement over passing baseline",
+    x = "Feature representation",
+    y = "RMSE improvement (%)"
+  ) +
+  theme_minimal()
+```
+
+The results indicate that passing statistics alone provide limited explanatory and predictive value for goal scoring. The passing-based baseline model explained only 7.5% of the training deviance and achieved a cross-validation RMSE of 1.209. Adding total shots resulted in a relatively modest improvement of 2.8%, suggesting that shooting volume alone does not fully capture attacking effectiveness.
+
+More substantial improvements were observed when measures of shooting accuracy and effectiveness were incorporated. The Traditional Shooting model achieved the lowest cross-validation RMSE of 0.986, representing an 18.5% improvement over the passing baseline. The Engineered Shooting model performed comparably, achieving an RMSE of 0.988 and an improvement of 18.3%.
+
+Although the engineered features did not outperform the traditional shooting statistics, they provided comparable predictive performance while exhibiting lower multicollinearity. The maximum VIF decreased from 2.613 in the Traditional Shooting model to 2.070 in the Engineered Shooting model.
+
+The mixed models also demonstrated substantial improvements over the passing baseline but did not outperform either of the leading models.
+
+Overall, these findings suggest that incorporating measures of shooting effectiveness provides considerably more information about goal scoring than relying on passing statistics or shooting volume alone. Engineered attacking efficiency metrics appear to offer a viable alternative to traditional shooting statistics, particularly when reducing predictor redundancy is a consideration. Since these variables are derived from observed match events, the findings should be interpreted within the context of same-match goal-scoring analysis rather than pre-match forecasting.
+
+```{r}
+anova(
+  feature_models[["Passing Baseline"]],
+  feature_models[["Traditional Shots"]],
+  feature_models[["Traditional Shooting"]],
+  test = "Chisq"
+)
+```
+
+```{r}
+anova(
+  feature_models[["Passing Baseline"]],
+  feature_models[["Engineered Shooting"]],
+  test = "Chisq"
+)
+```
+
+```{r}
+anova(
+  feature_models[["Traditional Shots"]],
+  feature_models[["Mixed A"]],
+  test = "Chisq"
+)
+```
+
+### Contextual Predictor Sensitivity Analysis
+
+Following the evaluation of traditional and engineered features, a sensitivity analysis is conducted to assess the contribution of additional contextual predictors. Goals conceded is evaluated for potential removal because it represents another outcome of the same match and has not demonstrated statistical significance across the reduced models.
+
+League is also evaluated as a categorical predictor to determine whether accounting for differences across the five European leagues improves model performance or changes the estimated relationships between passing statistics, shooting statistics, and goal scoring.
+
+```{r}
+league_lookup <- model_data |>
+  select(
+    match_id,
+    league
+  ) |>
+  distinct()
+
+stopifnot(
+  !anyDuplicated(league_lookup$match_id)
+)
+
+cv_data_context <- cv_data |>
+  select(-any_of("league")) |>
+  left_join(
+    league_lookup,
+    by = "match_id",
+    relationship = "many-to-one"
+  ) |>
+  mutate(
+    league = factor(league)
+  )
+
+stopifnot(
+  nrow(cv_data_context) == nrow(cv_data),
+  !anyNA(cv_data_context$league)
+)
+
+table(cv_data_context$league)
+```
+
+```{r}
+stopifnot(
+  nrow(train_pp) == nrow(train),
+  all(train_pp$goals == train$goals),
+  all(
+    as.character(train_pp$home) ==
+    as.character(train$home)
+  )
+)
+
+train_pp_context <- train_pp |>
+  select(-any_of(c("match_id", "league"))) |>
+  mutate(
+    match_id = train$match_id
+  ) |>
+  left_join(
+    league_lookup,
+    by = "match_id",
+    relationship = "many-to-one"
+  ) |>
+  mutate(
+    league = factor(league)
+  )
+
+stopifnot(
+  !anyNA(train_pp_context$league)
+)
+```
+
+```{r}
+shortlisted_formulas <- list(
+  "4A" = formula(pois_reduced_4a),
+  "4D" = formula(pois_reduced_4d)
+)
+
+context_formulas <- list()
+
+for (model_name in names(shortlisted_formulas)) {
+
+  f <- shortlisted_formulas[[model_name]]
+
+  context_formulas[[
+    paste(model_name, "Original")
+  ]] <- f
+
+  context_formulas[[
+    paste(model_name, "No Goals Conceded")
+  ]] <- update(
+    f,
+    . ~ . - goals_conceded
+  )
+
+  context_formulas[[
+    paste(model_name, "With League")
+  ]] <- update(
+    f,
+    . ~ . + league
+  )
+
+  context_formulas[[
+    paste(model_name, "League Only")
+  ]] <- update(
+    f,
+    . ~ . - goals_conceded + league
+  )
+}
+```
+
+```{r}
+context_models <- lapply(
+  context_formulas,
+  function(f) {
+
+    glm(
+      formula = f,
+      data = train_pp_context,
+      family = poisson(link = "log")
+    )
+  }
+)
+```
+
+```{r}
+get_comparable_vif <- function(model) {
+
+  values <- car::vif(model)
+
+  if (is.matrix(values)) {
+
+    adjusted <- values[, "GVIF"] ^
+      (1 / values[, "Df"])
+
+    return(adjusted)
+  }
+
+  values
+}
+```
+
+```{r}
+context_fit <- bind_rows(
+  lapply(names(context_models), function(model_name) {
+
+    model <- context_models[[model_name]]
+
+    tibble(
+      Model = model_name,
+
+      Predictor_Terms =
+        length(attr(terms(model), "term.labels")),
+
+      Coefficients = length(coef(model)) - 1,
+
+      AIC = AIC(model),
+
+      BIC = BIC(model),
+
+      Deviance_Explained =
+        1 - deviance(model) /
+        model$null.deviance,
+
+      Max_Adjusted_VIF =
+        max(get_comparable_vif(model))
+    )
+  })
+)
+
+kable(
+  context_fit,
+  digits = 3,
+  caption = "Contextual predictor sensitivity analysis"
+)
+```
+
+```{r}
+context_cv_predictions <- run_grouped_cv(
+  cv_data_context,
+  context_formulas
+)
+
+context_cv_summary <- context_cv_predictions |>
+  group_by(Model) |>
+  group_modify(
+    ~ calculate_metrics(
+      .x$Actual,
+      .x$Predicted
+    )
+  ) |>
+  ungroup() |>
+  rename(
+    CV_RMSE = RMSE,
+    CV_MAE = MAE,
+    CV_R2 = R2,
+    CV_Poisson_Deviance =
+      Mean_Poisson_Deviance
+  )
+
+context_comparison <- context_fit |>
+  left_join(
+    context_cv_summary,
+    by = "Model"
+  ) |>
+  arrange(CV_RMSE)
+
+kable(
+  context_comparison,
+  digits = 3,
+  caption = "Contextual predictor performance comparison"
+)
+```
+
+```{r}
+context_coefficients <- bind_rows(
+  lapply(names(context_models), function(model_name) {
+
+    coefficient_table <- as.data.frame(
+      summary(
+        context_models[[model_name]]
+      )$coefficients
+    )
+
+    coefficient_table$Predictor <-
+      rownames(coefficient_table)
+
+    tibble(
+      Model = model_name,
+      Predictor = coefficient_table$Predictor,
+      Estimate = coefficient_table[[1]],
+      Std_Error = coefficient_table[[2]],
+      P_Value = coefficient_table[[4]]
+    )
+  })
+)
+
+context_passing_coefficients <-
+  context_coefficients |>
+  filter(
+    Predictor %in% c(
+      "pass_share_pct",
+      "pass_accuracy_pct"
+    )
+  )
+
+kable(
+  context_passing_coefficients,
+  digits = 4,
+  caption = "Passing coefficient stability across contextual models"
+)
+```
+
+```{r}
+ggplot(
+  context_passing_coefficients,
+  aes(
+    x = Model,
+    y = Estimate,
+    color = Predictor
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  geom_point(
+    position = position_dodge(width = 0.5),
+    size = 3
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = Estimate - 1.96 * Std_Error,
+      ymax = Estimate + 1.96 * Std_Error
+    ),
+    position = position_dodge(width = 0.5),
+    width = 0.2
+  ) +
+  coord_flip() +
+  labs(
+    title = "Passing Coefficient Stability",
+    subtitle = "Sensitivity to contextual predictor selection",
+    x = "Model",
+    y = "Coefficient estimate",
+    color = "Predictor"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+final_candidate_comparison <- bind_rows(
+
+  combined_model_comparison |>
+    transmute(
+      Model,
+      Analysis = "Reduced Models",
+      AIC,
+      BIC,
+      Deviance_Explained,
+      Max_VIF,
+      CV_RMSE,
+      CV_MAE,
+      CV_R2,
+      CV_Poisson_Deviance
+    ),
+
+  feature_comparison |>
+    filter(
+      Model %in% c(
+        "Passing Baseline",
+        "Traditional Shots"
+      )
+    ) |>
+    transmute(
+      Model,
+      Analysis = "Feature Comparison",
+      AIC,
+      BIC,
+      Deviance_Explained,
+      Max_VIF,
+      CV_RMSE,
+      CV_MAE,
+      CV_R2,
+      CV_Poisson_Deviance
+    ),
+
+  context_comparison |>
+    filter(!grepl("Original$", Model)) |>
+    transmute(
+      Model,
+      Analysis = "Contextual Sensitivity",
+      AIC,
+      BIC,
+      Deviance_Explained,
+      Max_VIF = Max_Adjusted_VIF,
+      CV_RMSE,
+      CV_MAE,
+      CV_R2,
+      CV_Poisson_Deviance
+    )
+) |>
+  mutate(
+    Low_Multicollinearity = Max_VIF < 5
+  ) |>
+  arrange(CV_RMSE)
+
+kable(
+  final_candidate_comparison,
+  digits = 3,
+  caption = "Consolidated final candidate model comparison"
+)
+```
+
+```{r}
+recommended_candidates <- final_candidate_comparison |>
+  filter(Low_Multicollinearity) |>
+  arrange(CV_RMSE) |>
+  slice_head(n = 5)
+
+kable(
+  recommended_candidates,
+  digits = 3,
+  caption = "Top-performing low-multicollinearity candidates"
+)
+```
+
+```{r}
+ggplot(
+  final_candidate_comparison,
+  aes(
+    x = Max_VIF,
+    y = CV_RMSE,
+    color = Analysis
+  )
+) +
+  geom_point(
+    size = 3,
+    alpha = 0.8
+  ) +
+  geom_vline(
+    xintercept = 5,
+    linetype = "dashed",
+    color = "gray50"
+  ) +
+  scale_x_log10() +
+  labs(
+    title = "Model Performance and Multicollinearity",
+    subtitle = "Comparison of candidate Poisson regression models",
+    x = "Maximum VIF (log scale)",
+    y = "Cross-validation RMSE",
+    color = "Analysis"
+  ) +
+  theme_minimal()
+```
+
+The final candidate models are evaluated based on cross-validation performance, multicollinearity, model complexity, and relevance to the research questions. Rather than selecting a model solely based on the lowest prediction error or information criterion, preference is given to models that provide a reasonable balance between predictive performance and interpretability.
+
+Particular consideration is given to the comparison between traditional shooting statistics and engineered attacking efficiency metrics, as well as the contribution of contextual variables. The selected candidate models will be carried forward for final diagnostic evaluation, assessment of within-match dependency, and interpretation of regression coefficients.
+
+```{r}
+dir.create(
+  "modeling_results",
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+write_csv(
+  combined_model_comparison,
+  "modeling_results/reduced_model_comparison.csv"
+)
+
+write_csv(
+  feature_comparison,
+  "modeling_results/feature_comparison.csv"
+)
+
+write_csv(
+  feature_improvement,
+  "modeling_results/feature_improvement.csv"
+)
+
+write_csv(
+  context_comparison,
+  "modeling_results/contextual_comparison.csv"
+)
+
+write_csv(
+  final_candidate_comparison,
+  "modeling_results/final_candidate_comparison.csv"
+)
+write_csv(
+  recommended_candidates,
+  "modeling_results/recommended_candidates.csv"
+)
+```
