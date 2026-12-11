@@ -4,8 +4,8 @@ subtitle: "DATA 621 -- Business Analytics and Data Mining"
 author:
   - name: Kevin Havis
   - name: Michael Drake
-  - name: Rebecca Bronsteain
-  - name: Aaliyah John-Henry
+  - name: Rebecca Bronstein
+  - name: Aaliyah John-Harry
 date: today
 format:
   pdf:
@@ -13,8 +13,9 @@ format:
     number-sections: true
     fig-width: 7
     fig-height: 4.5
+    fig-pos: "H"
 execute:
-  echo: true
+  echo: false
   warning: false
   message: false
 ---
@@ -26,9 +27,15 @@ execute:
 library(tidyverse)
 library(corrplot)
 library(psych)
-library(MASS)
 library(pscl)
 library(car)
+library(caret)
+library(kableExtra)
+
+# MASS is called with :: rather than attached so its select() doesn't mask dplyr's
+
+# Set early so the holdout split later in the document is reproducible
+set.seed(621)
 
 theme_set(theme_minimal())
 ```
@@ -41,29 +48,84 @@ ratings and label appeal.
 
 # Data Exploration
 
+We first load both data sets. We will drop the index to ensure we do not accidentally use it in our feature set. The goal of data exploration is to inform ourselves of the characteristics of the dataset, discover important relationships, and get a general idea of what preprocessing steps may be necessary.
+
 ```{r load-data}
 #| label: load-data
 
-train <- read_csv("data/wine-training-data.csv")
-evaluation <- read_csv("data/wine-evaluation-data.csv")
+# Resolve the data directory whether we're executing from the project root
+# (e.g. an interactive "Run All") or from hw5/ itself (quarto render's default)
+data_dir <- if (dir.exists("data")) "data" else "hw5/data"
 
-train <- train %>% select(-INDEX)
+train <- read_csv(file.path(data_dir, "wine-training-data.csv"))
+evaluation <- read_csv(file.path(data_dir, "wine-evaluation-data.csv"))
+
+train <- train |> select(-INDEX)
 ```
 
 ## Size and Structure
 
+We have a ~12,800 row data set with 15 columns: the target, twelve chemical properties of the wine, and two marketing variables, `LabelAppeal` (a score from -2 to 2) and `STARS` (an expert rating from 1 to 4). All variables are numeric.
+
 ```{r data-structure}
 #| label: data-structure
+dim(train)
 
-# TODO: dim(), glimpse(), etc.
+glimpse(train)
 ```
 
 ## Summary Statistics
 
-```{r summary-stats}
-#| label: summary-stats
+We check the spread of each variable for skew, outliers, and anomalous values. Two things stand out:
 
-# TODO: mean / sd / median summary table
+- Roughly a fifth to a quarter of the values in most chemical variables are negative (for example, `r round(100 * mean(train$Chlorides < 0, na.rm = TRUE))`% of `Chlorides`), which is impossible for a concentration. These are too common to be typos; the values look as though they were centered or otherwise transformed before we received them. We treat them as relative measures rather than errors.
+- `STARS` is missing for `r format(sum(is.na(train$STARS)), big.mark = ",")` wines (`r round(100 * mean(is.na(train$STARS)))`%), far more than any other variable.
+
+```{r summary-table}
+#| label: summary-table
+
+# Mean, SD, median and range for each variable, with missing counts
+train |>
+  psych::describe() |>
+  as.data.frame() |>
+  rownames_to_column("Variable") |>
+  transmute(Variable,
+            Missing = nrow(train) - n,
+            Mean = mean, SD = sd, Median = median, Min = min, Max = max) |>
+  kable(digits = 2, format.args = list(big.mark = ","))
+```
+
+```{r summary-stats}
+#| label: fig-summary-stats
+#| fig-cap: "Spread of each numeric variable. Box = IQR, line = median, dot = mean; panel titles show missing counts."
+#| fig-width: 10
+#| fig-height: 8
+
+num_long <- train |>
+  select(where(is.numeric)) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value")
+
+na_labels <- num_long |>
+  group_by(variable) |>
+  summarise(n_na = sum(is.na(value))) |>
+  mutate(label = if_else(n_na > 0, paste0(variable, " (", n_na, " NA)"), variable)) |>
+  select(variable, label) |>
+  deframe()
+
+num_long |>
+  filter(!is.na(value)) |>
+  ggplot(aes(x = value, y = "")) +
+  geom_boxplot(fill = "#cfe0f3", color = "#2a6cb3", linewidth = 0.4,
+               outlier.size = 0.6, outlier.alpha = 0.3, width = 0.5) +
+  stat_summary(fun = mean, geom = "point", color = "#1b3f6b", size = 2) +
+  facet_wrap(~ variable, scales = "free_x", ncol = 3,
+             labeller = as_labeller(na_labels)) +
+  labs(x = NULL, y = NULL) +
+  theme(axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank(),
+        strip.text = element_text(hjust = 0, face = "bold"))
 ```
 
 ## Distribution of the Target
@@ -71,17 +133,47 @@ train <- train %>% select(-INDEX)
 ```{r target-distribution}
 #| label: fig-target-distribution
 #| fig-cap: "Distribution of TARGET (cases purchased)"
-
-# TODO: bar chart of TARGET; compare mean vs. variance to check Poisson dispersion assumption
+ggplot(train, aes(x = TARGET)) +
+  geom_bar(fill = "#cfe0f3", color = "#2a6cb3", linewidth = 0.4)
 ```
 
+```{r target-dispersion}
+#| label: target-dispersion
+
+# Poisson assumes mean == variance; compare overall and for the non-zero counts,
+# since a spike at zero can mask how dispersed the rest of the distribution is
+bind_rows(
+  train |> summarise(Subset = "All", mean = mean(TARGET), variance = var(TARGET),
+                     prop_zero = mean(TARGET == 0)),
+  train |> filter(TARGET > 0) |>
+    summarise(Subset = "TARGET > 0", mean = mean(TARGET), variance = var(TARGET),
+              prop_zero = 0)
+) |>
+  kable(digits = 3)
+```
+
+`TARGET` ranges from 0 to 8 cases with a mean of about 3. The most important feature is the spike at zero: `r format(sum(train$TARGET == 0), big.mark = ",")` wines (21%) sold no cases, but only `r sum(train$TARGET == 1)` sold one case. A Poisson distribution with a mean of 3 would predict only about 5% zeros, and more ones than zeros. This suggests the data contains two groups: wines that distributors never buy, and wines that are bought, whose counts are roughly bell-shaped around 4.
+
+The dispersion table supports this. Poisson regression assumes the variance equals the mean. Overall, the variance (3.71) is only slightly above the mean (3.03), and only because of the zeros; among wines that were purchased, the variance (1.55) is less than half the mean (3.85), so the data is *underdispersed*. Negative binomial regression only handles variance above the mean, so we expect it to add little here, while a zero-inflated model, which treats the zeros as a separate group, should help.
+
 ## Distributions of Predictors
+
+The chemical variables are symmetric, sharply peaked, and centered near zero with long tails on both sides, consistent with the transformation noted above. `AcidIndex` is right-skewed (median 8, maximum 17). `STARS` and `LabelAppeal` are discrete scales.
 
 ```{r distributions}
 #| label: fig-distributions
 #| fig-cap: "Distributions of predictor variables"
 
-# TODO: histograms or density plots of predictor variables
+# Pivot into long format to make it easier to visualize
+train_long <- train |>
+  select(-TARGET) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value")
+
+ggplot(train_long |> filter(!is.na(value)), aes(x = value)) +
+  geom_histogram(bins = 30, fill = "#cfe0f3", color = "#2a6cb3", linewidth = 0.3) +
+  facet_wrap(~ variable, scales = "free", ncol = 4) +
+  labs(x = NULL, y = "Count") +
+  theme_minimal(base_size = 9.6)
 ```
 
 ## Correlation with Target
@@ -89,9 +181,49 @@ train <- train %>% select(-INDEX)
 ```{r correlation}
 #| label: fig-correlation
 #| fig-cap: "Correlation matrix of all variables"
+#| fig-width: 10
+#| fig-height: 10
 
-# TODO: correlation matrix / correlation with TARGET
+cor_matrix <- train |>
+  select(where(is.numeric)) |>
+  cor(use = "pairwise.complete.obs")
+
+corrplot(cor_matrix,
+         method = "color",
+         type = "lower",
+         order = "hclust",
+         addCoef.col = "black",
+         number.cex = 0.6,
+         tl.col = "black",
+         tl.cex = 0.7,
+         tl.srt = 45,
+         diag = FALSE)
 ```
+
+Only three variables are meaningfully correlated with the target: `STARS` (0.56), `LabelAppeal` (0.36), and `AcidIndex` (-0.25). Both marketing variables point in the expected direction: better ratings and more appealing labels go with more cases sold. Every chemical property has a correlation below 0.1 in magnitude, so we expect them to contribute little. The predictors are also nearly uncorrelated with each other, so multicollinearity is unlikely to be a problem. Note that the `STARS` correlation is computed only over rated wines; the unrated wines are discussed next.
+
+Following the assignment's hint, we compare the average target for wines where each variable is missing versus observed.
+
+```{r target-by-missing}
+#| label: target-by-missing
+
+# Mean TARGET when each variable is missing vs. observed; a large gap means
+# the missingness itself carries signal
+train |>
+  select(where(~ any(is.na(.x))), TARGET) |>
+  pivot_longer(-TARGET, names_to = "variable", values_to = "value") |>
+  group_by(variable) |>
+  summarise(
+    n_missing         = sum(is.na(value)),
+    mean_target_na    = mean(TARGET[is.na(value)]),
+    mean_target_obs   = mean(TARGET[!is.na(value)]),
+    .groups = "drop"
+  ) |>
+  arrange(desc(abs(mean_target_na - mean_target_obs))) |>
+  kable(digits = 3)
+```
+
+Missingness in `STARS` is one of the strongest signals in the data. Unrated wines average 1.18 cases against 3.69 for rated wines, and `r round(100 * mean(train$TARGET[is.na(train$STARS)] == 0))`% of unrated wines sold nothing, compared with 20% of 1-star wines and none at 3 or 4 stars. A plausible explanation is that wines the experts did not review get little attention from distributors. Missingness in the chemical variables, by contrast, changes the average by at most about 0.1 cases, so it carries no real signal.
 
 ## Missing Data
 
@@ -99,69 +231,145 @@ train <- train %>% select(-INDEX)
 #| label: fig-missing
 #| fig-cap: "Proportion of missing values by variable"
 
-# TODO: count / proportion of missing values per variable
+missing_props <- train_long |>
+  group_by(variable) |>
+  summarise(proportion_missing = mean(is.na(value)), .groups = "drop")
+
+ggplot(missing_props, aes(x = reorder(variable, proportion_missing),
+                          y = proportion_missing)) +
+  geom_col(fill = "#cfe0f3", color = "#2a6cb3", linewidth = 0.4) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Proportion missing")
 ```
 
-_Discuss what the exploration reveals: the shape and dispersion of `TARGET` relative to Poisson
-assumptions, notable predictor distributions, correlations with the target, and which variables
-have meaningful missingness (recall the hint that missingness itself, e.g. of `STARS`, may be
-predictive)._
+Apart from `STARS`, the chemical variables are missing for between 3% and 10% of wines.
+
+Our exploratory data analysis has revealed some key insights on this dataset that we must address in our modeling:
+
+- The target has far more zeros than a Poisson distribution allows and is underdispersed otherwise, so we expect standard Poisson and negative binomial models to underpredict zeros, and we will try zero-inflated models
+- Missing `STARS` values are highly predictive and should be kept as information rather than imputed away
+- Missing chemical values carry no signal and can be imputed simply
+- `AcidIndex` is skewed and may benefit from a transformation
+- Only the two marketing variables and `AcidIndex` look strongly related to sales; the chemical properties are likely to have small effects
 
 # Data Preparation
 
 ## Missingness Flags and Imputation
 
-_Describe the imputation strategy. Given the assignment's hint, consider retaining a missingness
-flag for `STARS` (and any other variable) as a predictor in its own right rather than only
-imputing it away._
+We must now address our strategy for handling missing values.
+
+- `STARS`: rather than imputing a typical rating, we treat "unrated" as its own category. We add a flag, `STARS_NA`, and set the missing ratings to 0. Filling them with a typical rating (the median is 2) would claim that unrated wines sell like 2-star wines, when in fact they sell less than 1-star wines.
+- Chemical variables: we impute with the median, which is less sensitive to the long tails we saw. Because their missingness carries no signal, we do not add flags for them. Median imputation assumes the values are missing at random; since wines with and without these values sell almost identically, that assumption looks reasonable here.
+- The medians are learned from the training data and reused for the evaluation data and the holdout split, so no information leaks from the data we predict on.
 
 ```{r missing-flags-impute}
 #| label: missing-flags-impute
 
-# TODO: missingness flags and imputation
+chem_vars <- c("ResidualSugar", "Chlorides", "FreeSulfurDioxide",
+               "TotalSulfurDioxide", "pH", "Sulphates", "Alcohol")
+
+# Medians are learned from a reference set (train) and passed in, so the
+# evaluation data and holdout split are imputed without leakage
+learn_impute_stats <- function(df) {
+  df |> summarise(across(all_of(chem_vars), ~ median(.x, na.rm = TRUE)))
+}
+
+impute_wine <- function(df, stats) {
+  df |>
+    mutate(
+      # Unrated wines sell far fewer cases, so keep the missingness as a flag
+      # and give STARS its own "unrated" level of 0
+      STARS_NA = as.integer(is.na(STARS)),
+      STARS    = replace_na(STARS, 0),
+      across(all_of(chem_vars), ~ coalesce(.x, stats[[cur_column()]]))
+    )
+}
+
+impute_stats <- learn_impute_stats(train)
+train_imputed <- impute_wine(train, impute_stats)
+
+cat("Remaining missing values:", is.na(train_imputed) |> sum())
 ```
 
 ## Feature Transformations
 
-_Describe any bucketing, log/sqrt/Box-Cox transforms, or derived variables and the rationale for
-each._
+We make the following transformations:
+
+- `AcidIndex` is strictly positive (minimum 4) and right-skewed, so we log transform it.
+- `STARS` and `LabelAppeal` are bucketed into categories (`STARS_f`, `LabelAppeal_f`). As numbers, they assume every extra star or label point changes sales by the same proportion. As buckets, each level gets its own effect, which lets us check whether that assumption holds. This gives us two feature sets, numeric and bucketed, which form the basis of our pairs of models below.
+- We leave the chemical variables as they are. They are already symmetric, and because they contain negative values, log, square root, and Box-Cox transforms are not possible. With correlations near zero, we also saw little to gain from combining them into ratios.
 
 ```{r transformations}
 #| label: transformations
 
-# TODO: bucketing, log/sqrt/Box-Cox transforms, derived variables
+transform_wine <- function(df) {
+  df |>
+    mutate(
+      # AcidIndex is strictly positive and right skewed
+      AcidIndex = log(AcidIndex),
+
+      # STARS and LabelAppeal as buckets, so each level gets its own effect
+      # rather than assuming a constant multiplicative step between levels
+      STARS_f       = factor(STARS),
+      LabelAppeal_f = factor(LabelAppeal)
+    )
+}
+
+prep_wine <- function(df, stats) {
+  df |> impute_wine(stats) |> transform_wine()
+}
+
+train_model <- transform_wine(train_imputed)
+
+# Two feature sets: numeric STARS / LabelAppeal plus the missing flag, or the
+# bucketed versions (where STARS_f level 0 already encodes "unrated")
+f_numeric  <- TARGET ~ . - STARS_f - LabelAppeal_f
+f_bucketed <- TARGET ~ . - STARS - STARS_NA - LabelAppeal
 ```
 
 # Build Models
+
+For each model family we build two versions. Model 1 uses every predictor, with `STARS` and `LabelAppeal` as numbers plus the `STARS_NA` flag; it is our baseline. Model 2 uses the bucketed ratings, followed by backward elimination by AIC: we start with all features, remove the least informative one, refit, and repeat until removing another feature no longer improves AIC. We chose this automated approach because the exploration gave us no strong reason to drop any particular chemical variable by hand.
 
 ## Poisson Regression Models
 
 ### Poisson Model 1
 
-_Describe the variable selection rationale for this model._
-
 ```{r poisson-1}
 #| label: poisson-1
 
-# TODO: fit first Poisson model
+# All predictors, numeric ratings plus the STARS missing flag
+pois_1 <- glm(f_numeric, family = poisson, data = train_model)
+summary(pois_1)
 ```
+
+The residual deviance (13,807 on 12,779 degrees of freedom) is close to its degrees of freedom, so the model fits reasonably overall. The strongest effects are the ones we expected from exploration. Poisson coefficients act multiplicatively on the expected number of cases: each additional star raises expected sales by about 21% ($e^{0.189}$), and an unrated wine sells about 43% as many cases as a 1-star wine ($e^{-0.651 - 0.189}$; because unrated wines are coded `STARS = 0`, the flag alone compares them with a hypothetical 0-star wine, so both terms are needed). Each point of label appeal adds about 17%. `AcidIndex` has a strong negative effect. The chemical variables have small coefficients; several are statistically significant, but with nearly 13,000 wines even tiny effects can be.
 
 ### Poisson Model 2
 
 ```{r poisson-2}
 #| label: poisson-2
 
-# TODO: fit second Poisson model
+# Bucketed ratings, then backward elimination by AIC
+pois_2 <- glm(f_bucketed, family = poisson, data = train_model) |>
+  step(direction = "backward", trace = 0)
+summary(pois_2)
 ```
+
+Backward elimination removes `FixedAcidity`, `CitricAcid`, `ResidualSugar`, and `Density`, all of which had large p-values in Model 1. The bucketed ratings show that the numeric model's constant 21% step per star was a simplification. Compared with unrated wines, 1-star wines sell about 2.2 times as many cases, 2 stars 3.0 times, 3 stars 3.4 times, and 4 stars 3.8 times. The effect is monotonic, but the biggest jump is from unrated to 1 star, and each further star adds less. `LabelAppeal` is similarly monotonic. AIC improves from 45,781 to 45,654, so the extra flexibility is worth its additional parameters.
 
 ## Negative Binomial Regression Models
 
 ### Negative Binomial Model 1
 
+The negative binomial models use the same two feature sets as the Poisson models, so that any difference between them comes from the distribution alone.
+
 ```{r nb-1}
 #| label: nb-1
 
-# TODO: fit first negative binomial model
+nb_1 <- MASS::glm.nb(f_numeric, data = train_model)
+summary(nb_1)
 ```
 
 ### Negative Binomial Model 2
@@ -169,16 +377,65 @@ _Describe the variable selection rationale for this model._
 ```{r nb-2}
 #| label: nb-2
 
-# TODO: fit second negative binomial model
+nb_2 <- MASS::glm.nb(formula(pois_2), data = train_model)
+summary(nb_2)
 ```
 
-## (Optional) Zero-Inflated Models
+Both negative binomial models give the same results as their Poisson counterparts: the coefficients agree to three decimal places and the AIC is about 2 higher, the cost of one extra parameter. The dispersion parameter theta is around 40,000, and the fit stopped at its iteration limit while still increasing it. As theta grows without bound, the negative binomial becomes the Poisson distribution, which is what happened here.
+
+This is what exploration predicted. The negative binomial adds a parameter for variance *above* the mean, but our target is underdispersed once the zeros are set aside, so the best it can do is collapse back to Poisson. The assignment suggests changing the input variables when this happens. Our two negative binomial models already use different inputs and both collapse the same way, because the issue is the shape of the target rather than the choice of predictors. We instead address the actual source of the problem, the excess zeros, with zero-inflated models.
+
+## Zero-Inflated Models
+
+A zero-inflated model has two parts: a logistic model that predicts whether a wine is a "structural zero" that distributors never buy, and a count model for how many cases are bought otherwise.
+
+We chose the zero part's variables from what exploration showed about the zeros:
+
+- **Rating**: 61% of unrated wines sold nothing, but so did 20% of 1-star wines, against 2.5% of 2-star wines and none at 3 or 4 stars. Whether a wine was rated is therefore not enough; its star level matters too. We use the `STARS_NA` flag together with numeric `STARS`. Bucketed stars would be more flexible, but because no 3- or 4-star wine sold zero cases, their zero-part coefficients cannot be estimated (their standard errors run into the hundreds).
+- **`AcidIndex`**, the strongest chemical signal.
+- **`LabelAppeal`**. Exploration showed the share of zeros is flat across label appeal, so we did not expect it to matter here; we include it because dropping it raises AIC by about 370. Its role is discussed under the coefficients below.
+
+The count part starts from the terms selected for Poisson Model 2. We then test whether the five chemical variables that are not significant once the zeros are modeled separately can be dropped. `step()` does not support zero-inflated models, so we compare the two versions with a likelihood ratio test.
 
 ```{r zero-inflated}
 #| label: zero-inflated
 
-# TODO: zero-inflated Poisson / negative binomial models, if pursued
+zi_zero <- "STARS_NA + STARS + LabelAppeal + AcidIndex"
+
+# Start from the Poisson Model 2 terms in the count part
+zi_count_full <- attr(terms(pois_2), "term.labels")
+zip_full <- zeroinfl(
+  as.formula(paste("TARGET ~", paste(zi_count_full, collapse = " + "), "|", zi_zero)),
+  data = train_model, dist = "poisson"
+)
+
+# Pruned count part: drop the chemical variables that lose significance
+# once the zeros are modeled separately
+zi_dropped <- c("Chlorides", "FreeSulfurDioxide", "TotalSulfurDioxide", "pH", "Sulphates")
+zi_count <- setdiff(zi_count_full, zi_dropped)
+zi_formula <- as.formula(paste(
+  "TARGET ~", paste(zi_count, collapse = " + "), "|", zi_zero
+))
+
+zip <- zeroinfl(zi_formula, data = train_model, dist = "poisson")
+
+# Is the pruned model significantly worse than the full one?
+lmtest::lrtest(zip, zip_full)
+cat("AIC full:", round(AIC(zip_full), 1), " AIC pruned:", round(AIC(zip), 1), "\n")
+
+summary(zip)
+
+# Started from the ZIP's estimates: from the default start the optimizer
+# stalls in a flat region of the zero part (NaN standard errors)
+zinb <- zeroinfl(zi_formula, data = train_model, dist = "negbin",
+                 start = list(count = zip$coefficients$count,
+                              zero  = zip$coefficients$zero))
+summary(zinb)
 ```
+
+Dropping the five chemical variables (`Chlorides`, both sulfur dioxide measures, `pH`, and `Sulphates`) costs nothing: the likelihood ratio test gives p = 0.60, and AIC falls from 40,872 to 40,866. Their apparent effects in the standard Poisson models were mostly helping to explain the zeros. The pruned ZIP keeps only `VolatileAcidity`, `Alcohol`, and `AcidIndex` from the chemistry.
+
+In the zero part, each additional star multiplies the odds of a wine never being bought by about 0.02 ($e^{-3.84}$). An unrated wine has about 8 times the odds of a 1-star wine ($e^{-1.77 + 3.84}$), and a higher `AcidIndex` also raises the odds. As before, the zero-inflated negative binomial (ZINB) collapses to the zero-inflated Poisson (ZIP), with a very large theta and the same coefficients, for the same reason.
 
 ## Multiple Linear Regression Models
 
@@ -187,66 +444,276 @@ _Describe the variable selection rationale for this model._
 ```{r lm-1}
 #| label: lm-1
 
-# TODO: fit first linear model
+lm_1 <- lm(f_numeric, data = train_model)
+summary(lm_1)
+par(mfrow = c(2, 2))
+plot(lm_1)
 ```
+
+The linear model explains about 54% of the variance in cases sold (adjusted R2 0.536). Its coefficients are in cases rather than proportions: each additional star adds about 0.78 cases and each point of label appeal about 0.46. However, a linear model ignores that the target is a count: it can predict fractional or negative sales and has no way to represent the spike at zero. The residual plots show the parallel bands typical of a discrete target, so the normality and constant-variance assumptions hold only approximately.
 
 ### Linear Model 2
 
 ```{r lm-2}
 #| label: lm-2
 
-# TODO: fit second linear model
+lm_2 <- lm(f_bucketed, data = train_model) |>
+  step(direction = "backward", trace = 0)
+summary(lm_2)
+par(mfrow = c(2, 2))
+plot(lm_2)
 ```
+
+With bucketed ratings and backward elimination, adjusted R2 rises slightly to 0.539. Unlike the Poisson version, elimination keeps `Density`, though it is only marginally significant. The bucketed star effects in cases (1.4, 2.4, 3.0, and 3.7 more cases than unrated wines) tell the same story of diminishing gains as Poisson Model 2.
 
 ## Coefficient Discussion
 
-_Discuss whether coefficient signs and magnitudes make sense across model types (Poisson vs.
-negative binomial vs. linear), noting cases where the sign or magnitude of a predictor (e.g. `pH`)
-differs across models, per the assignment's example. Flag and discuss any counterintuitive
-coefficients and whether the variable is retained._
+As the assignment notes, the variables we can reason about most directly are the number of stars and the label appeal, and both behave as expected in every model:
+
+- `STARS` is positive and strongly significant in all models, and the bucketed versions show a monotonic increase from unrated to 4 stars. Being unrated (`STARS_NA`) is strongly negative in the count models, and in the zero-inflated models it is the main driver of a wine never being bought. In the ZIP count part, a 1-star wine sells only about 6% more than an unrated one; the penalty for being unrated has moved almost entirely into the zero part. In other words, an unrated wine is much less likely to be bought, but if it is bought, it sells about like a 1-star wine.
+- `LabelAppeal` is positive and monotonic in every count and linear model, consistent with its theoretical effect.
+
+Comparing magnitudes across model types, the Poisson and linear coefficients agree once we account for scale. A Poisson coefficient is a proportional change, so multiplying it by the average of about 3 cases gives the approximate change in cases: 0.189 x 3.03 = 0.57 cases per star in Poisson Model 1 versus 0.78 in Linear Model 1, and 0.48 versus 0.46 for label appeal. The negative binomial coefficients are identical to the Poisson ones, as discussed above.
+
+The chemical variables have small effects whose signs are mostly consistent across models. `VolatileAcidity` (associated with a vinegar taste) and `AcidIndex` are negative everywhere, and `Alcohol` is positive everywhere. `pH`, the assignment's example, is slightly negative and only marginally significant in both the Poisson (p = 0.09) and linear (p = 0.06) models, and essentially zero (p = 0.995) in the ZIP model. We read this as `pH` having no reliable effect rather than a real change in direction.
+
+One coefficient is counterintuitive. In the zero part of the zero-inflated models, `LabelAppeal` is *positive*, which suggests a more appealing label makes a wine more likely to never be bought. The data explains it: the share of wines selling zero cases is flat across label appeal levels (about 20% at -2 and 22% at 2), while the number of cases sold rises steeply. The count part attributes a large effect to label appeal, and the zero part compensates so that the predicted share of zeros stays roughly level instead of falling. Label appeal drives *how many* cases a distributor buys, not *whether* they buy, and its net effect on expected sales is still strongly positive: if every wine had a label appeal of -2, the ZIP model's average prediction would be about 1.7 cases, against 3.7 cases if every wine had a label appeal of 2. We keep it in the zero part because removing it worsens the fit (AIC rises by about 370), but we would not read its zero-part coefficient on its own.
 
 # Select Models
 
 ## Dispersion Check
 
+Before comparing models, we formally test what we saw in exploration: whether the data is over- or underdispersed, whether the negative binomial improves on Poisson, and whether zero inflation does.
+
 ```{r dispersion-check}
 #| label: dispersion-check
 
-# TODO: likelihood ratio test comparing Poisson vs. negative binomial fit
+# Pearson dispersion statistic; ~1 is equidispersed, < 1 is underdispersed
+dispersion <- function(m) sum(residuals(m, type = "pearson")^2) / df.residual(m)
+
+tibble(
+  Model      = c("Poisson 1", "Poisson 2", "Neg. Binomial 1", "Neg. Binomial 2", "ZIP"),
+  Dispersion = map_dbl(list(pois_1, pois_2, nb_1, nb_2, zip), dispersion),
+  Theta      = c(NA, NA, nb_1$theta, nb_2$theta, NA)
+) |>
+  kable(digits = 3)
+
+# Poisson is nested in NB (theta -> Inf), so a likelihood ratio test applies;
+# the null sits on the boundary, so the p-value is halved. Floored at 0 since
+# theta not converging can leave NB's log-likelihood a hair below Poisson's
+lr_stat <- max(0, 2 * as.numeric(logLik(nb_2) - logLik(pois_2)))
+cat("LR statistic:", round(lr_stat, 3),
+    " p-value:", signif(pchisq(lr_stat, df = 1, lower.tail = FALSE) / 2, 3), "\n")
+
+# Vuong test: does zero inflation improve on the standard Poisson?
+vuong(pois_2, zip)
 ```
 
+- The Pearson dispersion statistic is about 0.88 for all four Poisson and negative binomial models, confirming mild underdispersion. For the zero-inflated Poisson it is much lower, about 0.45. This is what exploration predicted: once the zeros are handled by their own part, the remaining counts have a variance less than half their mean, and the Poisson count part does not allow for that. One consequence for inference is that the ZIP's standard errors are too large by roughly a factor of 1.5 ($1/\sqrt{0.45}$), so its p-values are conservative: we are understating significance, not overstating it.
+- The likelihood ratio test of negative binomial against Poisson gives a statistic of 0 (p = 0.5): the extra parameter adds nothing.
+- The Vuong test strongly favors the zero-inflated Poisson over Poisson Model 2 (z = -44.2, p < 0.001), even after the AIC and BIC corrections that penalize its extra parameters.
+
 ## Multicollinearity
+
+We check the variance inflation factor (VIF) for each Model 1. A VIF above 5 indicates a high degree of multicollinearity.
 
 ```{r vif}
 #| label: vif
 
-# TODO: variance inflation factors
+list(
+  "Poisson 1" = pois_1,
+  "Neg. Binomial 1" = nb_1,
+  "Linear 1" = lm_1
+) |>
+  map(vif) |>
+  map(~ enframe(.x, name = "Term", value = "VIF")) |>
+  bind_rows(.id = "Model") |>
+  pivot_wider(names_from = Model, values_from = VIF) |>
+  kable(digits = 2)
 ```
 
+Every VIF is below 3. The highest belong to `STARS` and `STARS_NA`, which is expected since `STARS` is 0 whenever the flag is 1. Multicollinearity is not a concern, so the coefficients are stable and can be interpreted individually.
+
 ## Model Comparison
+
+To compare the models, we use three criteria:
+
+- **AIC** for the count models, which rewards fit while penalizing extra parameters. The linear models' AIC is shown but is not comparable, because it is based on a continuous normal density rather than probabilities of whole counts.
+- **Mean squared error (MSE) and mean absolute error (MAE) on a holdout set.** We hold back 20% of the training data, fit each model's specification on the other 80%, and score it on the held-back wines. This shows which model works on data it has not seen. The imputation medians are again learned from the 80% only.
+- **Predicted zero rate** compared with the observed rate, which checks whether a model captures the spike at zero.
 
 ```{r model-comparison}
 #| label: model-comparison
 
-# TODO: compare models on AIC, average squared error
+models <- list(
+  "Poisson 1"       = pois_1,
+  "Poisson 2"       = pois_2,
+  "Neg. Binomial 1" = nb_1,
+  "Neg. Binomial 2" = nb_2,
+  "ZIP"             = zip,
+  "ZINB"            = zinb,
+  "Linear 1"        = lm_1,
+  "Linear 2"        = lm_2
+)
+
+# Holdout split from the raw training data, with imputation medians learned
+# from the training portion only
+holdout_index <- createDataPartition(train$TARGET, p = 0.8, list = FALSE)
+split_stats <- learn_impute_stats(train[holdout_index, ])
+train_split <- prep_wine(train[holdout_index, ], split_stats)
+test_split  <- prep_wine(train[-holdout_index, ], split_stats)
+
+# Refit each model's final specification on the training portion
+holdout_models <- map(models, ~ update(.x, data = train_split))
+
+mse <- function(actual, pred) mean((actual - pred)^2)
+mae <- function(actual, pred) mean(abs(actual - pred))
+
+# Average probability of a zero count under each model's own distribution,
+# to compare against the observed share of zeros (not defined for lm)
+predicted_zero_rate <- function(m) {
+  if (inherits(m, "zeroinfl")) {
+    mean(predict(m, type = "prob")[, 1])
+  } else if (inherits(m, "negbin")) {
+    mean(dnbinom(0, size = m$theta, mu = fitted(m)))
+  } else if (inherits(m, "glm")) {
+    mean(dpois(0, fitted(m)))
+  } else {
+    NA_real_
+  }
+}
+
+tibble(
+  Model          = names(models),
+  AIC            = map_dbl(models, AIC),
+  `Train MSE`    = map_dbl(models, ~ mse(train_model$TARGET, fitted(.x))),
+  `Holdout MSE`  = map_dbl(holdout_models,
+                           ~ mse(test_split$TARGET, predict(.x, test_split, type = "response"))),
+  `Holdout MAE`  = map_dbl(holdout_models,
+                           ~ mae(test_split$TARGET, predict(.x, test_split, type = "response"))),
+  `Predicted Zero Rate` = map_dbl(models, predicted_zero_rate)
+) |>
+  kable(digits = 3)
+
+cat("Observed zero rate:", round(mean(train_model$TARGET == 0), 3))
 ```
 
 ## Final Model Selection
 
-_State which count regression model is selected as final and justify the choice against the
-criteria discussed above (AIC, average squared error, parsimony, interpretability). Note that a
-count regression model must be selected for deployment even if a linear model performs
-comparably or better._
+The zero-inflated Poisson is the best count model on every criterion, but the size of its lead depends on the criterion:
 
-# Predictions on Evaluation Data
+- **Large on AIC and the zero rate.** Its AIC (40,866) is about 4,800 lower than the best standard Poisson model, and it predicts zeros at close to the observed rate (0.221 against 0.214), while the standard Poisson and negative binomial models predict only about 11%, half the true rate.
+- **Small on holdout error.** Its holdout MSE is 1.578 against 1.648 for Poisson Model 2, an improvement of about 4%, and its MAE is 0.959 against 1.014. A single 80/20 split cannot tell us whether a gap that small would hold on other samples.
+
+The ZINB matches the ZIP but uses one more parameter, so for parsimony we prefer the ZIP. Its training MSE of 1.622 (an average error of about 1.3 cases) compares with a baseline of 1.93 cases for always predicting the average.
+
+We also considered whether to accept slightly worse performance for a simpler model. Poisson Model 2 is a single equation and easier to explain than a two-part model, and on average prediction error it is nearly as good. We still prefer the ZIP because the difference that matters here is not average error: it is the only model that represents the wines that are never bought, which is 21% of the data and the most important pattern we found. It is also the simpler model in one respect, using three chemical variables instead of seven. The two-part structure is also useful to a manufacturer in its own right, because it separates *whether* a wine gets bought (driven mostly by being rated) from *how many* cases are bought (driven by stars and label appeal).
+
+The linear models perform reasonably, with holdout MSE close to the Poisson models (1.668 for Linear Model 2 against 1.648 for Poisson Model 2), and their coefficients are easy to explain in cases. We do not prefer them, however: they can predict negative or fractional sales, cannot represent the zeros, and are beaten on holdout error by Poisson Model 2 and the zero-inflated models.
+
+To make inferences from the selected model, we exponentiate its coefficients. In the count part, $e^{\beta}$ is the multiplicative change in expected cases *for wines that are bought*; for example, a 4-star wine sells about 46% more cases than an unrated wine that is bought ($e^{0.378}$). In the zero part, $e^{\beta}$ is the multiplicative change in the odds of a wine never being bought. Because of the underdispersion noted above, the standard errors are about 1.5 times too large, so confidence intervals are wider than they should be and the p-values conservative. We select the **zero-inflated Poisson** as our final model.
+
+## Choosing a Whole-Number Prediction
+
+The model's natural output is an expected number of cases. For a wine with a 40% chance of never being bought and otherwise likely to sell 4 cases, that expected value is about 2.4, a number of cases the wine is unlikely to sell. Rounding expected values therefore predicts very few zeros, which undoes the pattern we chose this model to capture. The ZIP gives a full probability for every count, so we compare three ways of turning it into a whole number on the holdout set: rounding the expected value, the median of each wine's predicted distribution, and the most likely count.
+
+```{r point-predictions}
+#| label: point-predictions
+
+# Median of each wine's predicted count distribution
+dist_median <- function(probs) {
+  counts <- as.integer(colnames(probs))
+  counts[apply(probs, 1, function(p) which(cumsum(p) >= 0.5)[1])]
+}
+dist_mode <- function(probs) {
+  as.integer(colnames(probs))[max.col(probs)]
+}
+
+zip_holdout <- holdout_models$ZIP
+holdout_probs <- predict(zip_holdout, test_split, type = "prob")
+holdout_mean  <- predict(zip_holdout, test_split, type = "response")
+y_holdout <- test_split$TARGET
+
+list(
+  "Rounded expected value" = round(holdout_mean),
+  "Median of distribution" = dist_median(holdout_probs),
+  "Most likely count"      = dist_mode(holdout_probs)
+) |>
+  map(~ tibble(
+    `Exact match` = mean(.x == y_holdout),
+    MAE           = mae(y_holdout, .x),
+    MSE           = mse(y_holdout, .x),
+    `Share 0`     = mean(.x == 0),
+    `Share 1`     = mean(.x == 1)
+  )) |>
+  bind_rows(.id = "Prediction") |>
+  bind_rows(tibble(Prediction = "Observed (holdout)",
+                   `Share 0` = mean(y_holdout == 0),
+                   `Share 1` = mean(y_holdout == 1))) |>
+  kable(digits = 3)
+```
+
+The median of each wine's distribution is the best whole-number prediction on two of the three error measures. It matches the actual count for 42.7% of holdout wines (against 33.8% for rounding) and has the lowest MAE (0.881 against 0.924). It also predicts zeros at close to the observed rate (18.4% against 21.3%), where rounding predicts under 2%. Rounding has the lower MSE (1.634 against 1.871), as expected: squared error rewards hedging toward the middle, and a wine that might sell 0 or 4 cases is safest predicted at 2. The most likely count errs the other way, predicting 37% zeros, because for many wines zero is the single most probable outcome even when the chance of selling something is higher overall.
+
+We use the median: it gets the most counts exactly right and keeps the zeros. Where a manufacturer needs the average number of cases across many wines, for example to plan production, the expected value is the right figure, so we report it as well.
+
+## Predictions on Evaluation Data
+
+With the zero-inflated Poisson selected, we run the evaluation dataset through it, imputing with the training data's medians rather than the evaluation data's own.
 
 ```{r predictions}
 #| label: predictions
 
-# TODO: apply the same preparation steps used on train to evaluation, then predict and write out
+final_model <- zip
+
+# Evaluation is prepared with train's imputation medians, not its own
+evaluation_model <- evaluation |>
+  rename(INDEX = IN) |>
+  prep_wine(impute_stats)
+
+eval_probs <- predict(final_model, newdata = evaluation_model, type = "prob")
+
+predictions <- evaluation_model |>
+  transmute(
+    INDEX,
+    TARGET_EXPECTED = predict(final_model, newdata = evaluation_model, type = "response"),
+    P_ZERO          = eval_probs[, 1],
+    TARGET          = dist_median(eval_probs)
+  )
+
+write_csv(predictions, file.path(data_dir, "wine-predictions.csv"))
+
+head(predictions) |>
+  kable(digits = 3)
+
+# Predicted count distribution against the training data's
+full_join(
+  count(predictions, Cases = TARGET, name = "n") |>
+    mutate(`Predicted share` = n / sum(n)) |> select(-n),
+  count(train, Cases = TARGET, name = "n") |>
+    mutate(`Training share` = n / sum(n)) |> select(-n),
+  by = "Cases"
+) |>
+  arrange(Cases) |>
+  mutate(across(-Cases, ~ replace_na(.x, 0))) |>
+  kable(digits = 3)
 ```
+
+For each wine we report three values: the expected number of cases (`TARGET_EXPECTED`), the probability that the wine sells nothing (`P_ZERO`), and our whole-number prediction (`TARGET`), the median of its predicted distribution. `P_ZERO` is the zero part of the model in a form a manufacturer can use directly: it flags the wines most at risk of not being bought at all. The first table shows the first six predictions; the second compares the share of each predicted count with the training data. The predicted shares follow the training data closely, with somewhat fewer zeros (18% against 21%) and a narrower spread (more 1s, 2s and 3s, fewer 5s and 6s), as expected when each wine is given a middle value of its own distribution. The full set of `r format(nrow(predictions), big.mark = ",")` predictions is included with this submission as `wine-predictions.csv`.
+
+# Conclusion
+
+Exploration showed that the number of cases sold has two parts: a large group of wines that distributors never buy, and a roughly bell-shaped count for the rest. The expert rating, and especially whether a wine was rated at all, along with label appeal, explain most of what can be predicted; the chemical properties add little. Because the data is underdispersed, the negative binomial models collapsed to Poisson, while the zero-inflated Poisson, which models the never-bought wines directly, was the best model on AIC, holdout error, and the share of zeros.
+
+For the manufacturer, the practical message is that getting a wine rated matters most for whether distributors buy it at all, while stars and label design drive how many cases they buy. Further improvements could come from trying other variables in the zero part of the model, or from models designed for underdispersed counts.
 
 # Appendix: R Code
 
-_This section is auto-populated by re-echoing the code chunks above when rendering to PDF; no
-additional content is needed here unless supplementary code is included._
+_This section re-echoes every code chunk above, without re-executing any of it, for reproducibility._
+
+```{r}
+#| label: appendix-code
+#| ref.label: !expr knitr::all_labels()
+#| echo: true
+#| eval: false
+```
