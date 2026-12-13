@@ -8,7 +8,9 @@ requirements (`assignment*.md`), a Quarto scaffold (`hw*.qmd`), and the
 
 You only need to do this once per computer.
 
-1. **Install R** (4.4 or later) from <https://cran.r-project.org/>.
+1. **Install R 4.6.x** from <https://cran.r-project.org/> (Windows, or macOS
+   on either Apple Silicon or Intel). Other R versions will try to compile
+   packages from source, which needs Rtools (Windows) or Xcode tools (Mac).
 2. **Install RStudio** (recommended) from <https://posit.co/download/rstudio-desktop/>.
 3. **Install Quarto** from <https://quarto.org/docs/get-started/> (RStudio
    bundles a copy, but installing it separately avoids version issues).
@@ -27,18 +29,17 @@ You only need to do this once per computer.
    ```
 
    This reads `renv.lock` and installs the exact package versions the rest
-   of the group is using (currently the `tidyverse`), into a project-local
-   library that won't affect other R projects on your machine. It can take a
-   few minutes the first time.
+   of the group is using, into a project-local library that won't affect
+   other R projects on your machine. Packages come from a dated Posit
+   Package Manager snapshot (the URL at the top of `renv.lock`), which keeps
+   prebuilt Windows and macOS binaries for every version, so nothing needs
+   compiling. It takes a minute or two the first time.
 
-6. **Render an assignment** to check everything works:
+   `renv::status()` should then report the project is in a consistent state.
 
-   ```r
-   quarto::quarto_render("hw1/hw1.qmd")
-   ```
-
-   or, from a terminal, `quarto render hw1/hw1.qmd`. This produces a PDF in
-   the `hw1/` folder.
+6. **Render an assignment** to check everything works: click **Render** in
+   RStudio, or from a terminal run `quarto render hw1/hw1.qmd`. This
+   produces a PDF in the `hw1/` folder.
 
 If a `.qmd` file uses a package that isn't installed (you'll see an error
 like `there is no package called 'X'`), install it and add it to the
@@ -49,7 +50,16 @@ renv::install("X")
 renv::snapshot()
 ```
 
-Then commit the updated `renv.lock`.
+Then commit the updated `renv.lock`. New packages come from the same
+snapshot date, so they stay compatible with everything else. To move the
+whole project to newer package versions, change the snapshot date in its
+own pull request:
+
+```r
+options(repos = c(CRAN = "https://packagemanager.posit.co/cran/YYYY-MM-DD"))
+renv::update()
+renv::snapshot()
+```
 
 ## Everyday Git Workflow
 
