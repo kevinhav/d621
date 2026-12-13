@@ -1,9 +1,7 @@
 {
   "bioconductor.enabled": true,
   "bioconductor.version": null,
-  "external.libraries": [
-    "/Library/Frameworks/R.framework/Versions/4.6/Resources/library"
-  ],
+  "external.libraries": [],
   "ignored.packages": [],
   "lockfile.sanitize": true,
   "package.dependency.fields": [
