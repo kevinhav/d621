@@ -1,0 +1,183 @@
+---
+title: "Beyond Possession"
+subtitle: "Do traditional match statistics explain goal scoring? — Big-5 European leagues, 2017–18"
+author: "Rebecca Bronstein, Kevin Havis, Aaliyah John-Harry, Michael Drake"
+date: today
+format:
+  revealjs:
+    slide-number: true
+    preview-links: auto
+    incremental: false
+    smaller: true
+    scrollable: true
+    fig-width: 8
+    fig-height: 4.5
+    df-print: kable
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+# Only reads the shared cleaned dataset; all modeling lives in the
+# modeling documents. Swap in their outputs once `modeling` is merged.
+library(dplyr)
+library(readr)
+library(ggplot2)
+library(knitr)
+
+team_match <- read_csv(
+  "processed_data/soccer_team_match_2017_18.csv",
+  show_col_types = FALSE
+)
+
+goal_mean <- mean(team_match$goals)
+goal_var  <- var(team_match$goals)
+```
+
+# Problem
+
+## Question
+
+Which match statistics are associated with goals, once we account for the structure of the data?
+
+- **Pass share:** do teams with more of the passes score more?
+- **Relative importance:** shots, accuracy, venue, opponent stats
+- **Heterogeneity:** do the associations change by team or league?
+- **Model family:** OLS vs. Poisson-family on a count outcome
+
+::: {.callout-note}
+Every predictor is observed *during* the match, so this is explanatory (post-match), not pre-kickoff forecasting.
+:::
+
+## Data
+
+- Wyscout event data, aggregated to **team-match** rows
+- `r format(n_distinct(team_match$match_id), big.mark = ",")` matches → `r format(nrow(team_match), big.mark = ",")` rows, `r n_distinct(team_match$team_id)` teams, 5 leagues
+- No missing values in the cleaned table; match pairs validated
+
+| Proxy | What it really is |
+|---|---|
+| `pass_share_pct` | Share of the two teams' recorded passes, not possession time |
+| `on_target_tagged` | Wyscout accuracy tag 1801, not the official shots-on-target count |
+
+<!-- TODO: add/remove engineered features once PredictorSelection is final
+     (see processed_data/soccer_engineered_feature_dictionary.csv) -->
+
+# Design decisions
+
+## Two rows per match
+
+- Each match contributes two non-independent rows
+- **Inference:** cluster-robust SEs by `match_id`
+- **Evaluation:** train/test split and grouped 5-fold CV by `match_id`, so a match never sits on both sides
+- **Preprocessing:** shift → Box-Cox → center/scale, fit on training folds only
+
+<!-- TODO: confirm seed / split ratio match the final modeling doc -->
+
+## Outcome is a low count
+
+```{r goal-dist}
+#| fig-height: 3.5
+team_match |>
+  count(goals) |>
+  ggplot(aes(goals, n)) +
+  geom_col(fill = "#3a86d4") +
+  labs(x = "Goals scored (team-match)", y = "Rows") +
+  theme_minimal(base_size = 14)
+```
+
+Mean `r round(goal_mean, 2)`, variance `r round(goal_var, 2)` unconditionally. The conditional dispersion is what decides Poisson vs. alternatives (next section).
+
+# Modeling
+
+## Candidate models
+
+| Family | Variants |
+|---|---|
+| OLS | goals, log(goals + 1); with/without opponent stats |
+| Poisson | with/without opponent stats |
+| Quasi-Poisson | same mean model, rescaled SEs |
+| Contextual | league, team effects, goals conceded |
+
+<!-- TODO: replace with the final candidate list from Modeling_Full_Final.qmd -->
+
+## Predictor selection
+
+- Dropped `passes_per_shot` (collinear with `shots_per_100_passes`)
+- Reduced models screened on VIF, AIC/BIC, CV deviance
+
+<!-- TODO: summarize PredictorSelection.qmd: final predictor set + max VIF -->
+
+## Comparison
+
+```{r model-comparison}
+#| eval: false
+# Enable once `modeling` is merged: reads its exported results.
+read_csv("modeling_results/final_candidate_comparison.csv",
+         show_col_types = FALSE) |>
+  select(Model, AIC, BIC, Deviance_Explained, Max_VIF,
+         CV_RMSE, CV_MAE, CV_Poisson_Deviance) |>
+  arrange(CV_RMSE) |>
+  kable(digits = 3)
+```
+
+::: {.callout-important}
+**Placeholder:** comparison table (CV RMSE / MAE / Poisson deviance).
+:::
+
+## Why not the lowest-RMSE model?
+
+- The OLS variants have similar RMSE but put some predictions **below zero goals**
+- Poisson-family predictions are non-negative and right-skewed, like the outcome
+- Dispersion check: **[value]**. Under-dispersed, so quasi-Poisson *shrinks* the SEs; we report the more conservative Poisson SEs
+
+<!-- TODO: fill dispersion + % negative predictions from final modeling run -->
+
+# Results
+
+## Selected model
+
+**[Model name]**: Poisson, predictors **[...]**
+
+<!-- TODO: coefficient table as incidence-rate ratios (exp(beta)) with
+     cluster-robust CIs, exported from the modeling doc -->
+
+::: {.callout-important}
+**Placeholder:** IRR table with cluster-robust 95% CIs.
+:::
+
+## What drives goals
+
+- **Shots / accuracy:** [effect as % change in expected goals per SD]
+- **Pass share:** [effect, conditional on shots]
+- **Home:** [effect]
+- **League / team context:** [does it add anything over the reduced model?]
+
+## Held-out performance
+
+<!-- TODO: test-set metrics + predicted vs. actual from
+     modeling_results/test_predictions.csv -->
+
+::: {.callout-important}
+**Placeholder:** test RMSE/MAE and a predicted-vs-actual plot.
+:::
+
+# Wrap-up
+
+## Limitations
+
+- One season; no player, lineup, or shot-location data (no xG)
+- Pass share ≠ possession; tagged shots ≠ official on-target
+- Within-match stats are partly outcomes of the score state (a team that's leading changes how it plays), so the coefficients are associations, not causal effects
+
+## Next steps
+
+- Add shot quality (xG, location) and team strength (Elo, prior season)
+- Multiple seasons to test stability
+- Joint home/away model (bivariate Poisson) instead of clustered rows
+
+## Questions {.center}
+
+Code and data: `final/` in the team repo
