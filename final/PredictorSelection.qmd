@@ -58,7 +58,7 @@ root_path <- "final/processed_data/soccer_model_features.csv"
 
 github_url <- paste0(
   "https://raw.githubusercontent.com/",
-  "kevinhav/d621/modeling/final/processed_data/",
+  "kevinhav/d621/main/final/processed_data/",
   "soccer_model_features.csv"
 )
 

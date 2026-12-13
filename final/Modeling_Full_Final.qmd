@@ -49,7 +49,7 @@ local_path = "processed_data/soccer_model_features.csv"
 # GitHub fallback
 github_url = paste0(
   "https://raw.githubusercontent.com/",
-  "kevinhav/d621/modeling/final/processed_data/",
+  "kevinhav/d621/main/final/processed_data/",
   "soccer_model_features.csv"
 )
 
@@ -3117,6 +3117,6 @@ write_csv(
 
 write_csv(
   test_with_preds,
-  "test_predictions.csv"
+  "modeling_results/test_predictions.csv"
 )
 ```
