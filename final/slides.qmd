@@ -1,11 +1,12 @@
 ---
 title: "Beyond Possession"
-subtitle: "Do traditional match statistics explain goal scoring? — Big-5 European leagues, 2017–18"
-author: "Rebecca Bronstein, Kevin Havis, Aaliyah John-Harry, Michael Drake"
+subtitle: "Do traditional soccer statistics really explain goal scoring? Big-5 European leagues, 2017–18"
+author: "Aaliyah John-Harry, Michael Drake, Rebecca Bronstein, Kevin Havis"
 date: today
 format:
   revealjs:
     slide-number: true
+    embed-resources: true
     preview-links: auto
     incremental: false
     smaller: true
@@ -20,8 +21,8 @@ execute:
 ---
 
 ```{r setup}
-# Only reads the shared cleaned dataset; all modeling lives in the
-# modeling documents. Swap in their outputs once `modeling` is merged.
+# Numbers and figures follow the final paper (D621FinalPaper.docx).
+# Figures in figures/ were exported from the paper.
 library(dplyr)
 library(readr)
 library(ggplot2)
@@ -38,45 +39,83 @@ goal_var  <- var(team_match$goals)
 
 # Problem
 
-## Question
 
-Which match statistics are associated with goals, once we account for the structure of the data?
+::: {.notes}
+**Speaker: Kevin**, introduction
 
-- **Pass share:** do teams with more of the passes score more?
-- **Relative importance:** shots, accuracy, venue, opponent stats
-- **Heterogeneity:** do the associations change by team or league?
-- **Model family:** OLS vs. Poisson-family on a count outcome
+- Welcome; introduce the team and the question in the title: do the stats we usually quote (possession, passing, shots) actually explain goals?
+:::
+
+## Why this question
+
+- Possession, passing and shots are the standard ways to judge a team, but they don't all say the same thing about goals
+- Prior work: possession explains *league* success but weakens at the match level once team quality and venue are controlled (Lago, 2009; Collet, 2013)
+- Shots and shots on goal separate winners from losers (Lago-Peñas et al., 2010)
+- Many box-score stats are built from the same events, so putting them all in one model makes it **multicollinear**
+
+
+::: {.notes}
+**Speaker: Kevin**
+
+- Possession is the headline stat, but the literature says it explains league tables better than individual matches
+- Shots and shots on goal separate winners from losers
+- The statistical problem: many stats are built from the same events, so a model that uses them all is multicollinear
+:::
+
+## Research questions
+
+| | Question | Evaluated by |
+|---|---|---|
+| **RQ1** | Which offensive statistics are most informative about goals? | CV accuracy |
+| **RQ2** | Does pass share stay associated with goals after other stats? | Clustered inference |
+| **RQ3** | Do engineered efficiency measures beat traditional shooting stats? | CV accuracy |
+| **RQ4** | Linear or count regression: which estimates goals best? | CV accuracy, valid predictions |
 
 ::: {.callout-note}
-Every predictor is observed *during* the match, so this is explanatory (post-match), not pre-kickoff forecasting.
+Every predictor is recorded *during* the match, so this explains a match after it's played. It doesn't forecast results before kickoff.
+:::
+
+
+::: {.notes}
+**Speaker: Kevin**
+
+- Walk through the four questions; RQ1, RQ3 and RQ4 are judged on cross-validated accuracy, RQ2 on clustered inference
+- Stress the callout: this explains a match after it's played; it's not a pre-kickoff forecast
+- Hand off to Aali for the data
 :::
 
 ## Data
 
-- Wyscout event data, aggregated to **team-match** rows
-- `r format(n_distinct(team_match$match_id), big.mark = ",")` matches → `r format(nrow(team_match), big.mark = ",")` rows, `r n_distinct(team_match$team_id)` teams, 5 leagues
-- No missing values in the cleaned table; match pairs validated
+- Wyscout match + event data (Pappalardo et al., 2019), aggregated to **team-match** rows
+- 1,826 matches → 3,652 rows, 98 teams, 5 leagues; 3,650 used for modeling (two zero-shot rows dropped)
+- No missing values or duplicates; every match has two team records
 
 | Proxy | What it really is |
 |---|---|
-| `pass_share_pct` | Share of the two teams' recorded passes, not possession time |
-| `on_target_tagged` | Wyscout accuracy tag 1801, not the official shots-on-target count |
+| Pass share | Share of the two teams' recorded passes, not time in possession |
+| Tagged shots on target | Wyscout accuracy tag; generally includes goals |
 
-<!-- TODO: add/remove engineered features once PredictorSelection is final
-     (see processed_data/soccer_engineered_feature_dictionary.csv) -->
+**Engineered:** shots per 100 passes, shot accuracy, passes per shot (dropped as redundant), opponent shots / passes / pass accuracy
 
-# Design decisions
 
-## Two rows per match
+::: {.notes}
+**Speaker: Aali**, data processing
 
-- Each match contributes two non-independent rows
-- **Inference:** cluster-robust SEs by `match_id`
-- **Evaluation:** train/test split and grouped 5-fold CV by `match_id`, so a match never sits on both sides
-- **Preprocessing:** shift → Box-Cox → center/scale, fit on training folds only
+- Wyscout event data rolled up to one row per team per match; goals taken from official results, not event records
+- Checks: no missing values or duplicates, two rows per match, team names fixed, shot audit found four goals without an accuracy tag
+- Two proxies to keep in mind: pass share is not possession time; on-target tags include goals
+- Engineered efficiency and opponent features; passes per shot dropped as a duplicate of shots per 100 passes
+- Hand off to Rebecca for exploration
+:::
 
-<!-- TODO: confirm seed / split ratio match the final modeling doc -->
+# Exploration
 
-## Outcome is a low count
+
+::: {.notes}
+**Speaker: Rebecca**, EDA
+:::
+
+## Goals are a low, skewed count
 
 ```{r goal-dist}
 #| fig-height: 3.5
@@ -88,96 +127,322 @@ team_match |>
   theme_minimal(base_size = 14)
 ```
 
-Mean `r round(goal_mean, 2)`, variance `r round(goal_var, 2)` unconditionally. The conditional dispersion is what decides Poisson vs. alternatives (next section).
+- Mean `r round(goal_mean, 2)`, variance `r round(goal_var, 2)` (ratio 1.18); 83.7% of rows have ≤ 2 goals
+- But **conditional** dispersion in the fitted Poisson model is ≈ 0.70, so it's *under*-dispersed
+
+
+::: {.notes}
+**Speaker: Rebecca**
+
+- 1.35 goals per team-match on average; 83.7% of rows have two goals or fewer
+- Raw variance-to-mean ratio 1.18 looks slightly overdispersed, but once predictors are in, the dispersion is about 0.70, i.e. underdispersed
+- That's why we compared count models against linear ones
+:::
+
+## League and venue
+
+:::: {.columns}
+::: {.column width="45%"}
+| League | Goals | Shots | Home gap |
+|---|---|---|---|
+| Germany | 1.40 | 11.91 | 0.408 |
+| France | 1.36 | 11.81 | 0.339 |
+| Spain | 1.35 | 11.24 | 0.400 |
+| England | 1.34 | 11.69 | 0.384 |
+| Italy | 1.34 | 12.30 | 0.234 |
+
+Italy shoots most but scores among the least. Volume isn't effectiveness.
+:::
+::: {.column width="55%"}
+![](figures/home_away_gaps.png)
+:::
+::::
+
+Home teams lead on goals, shots, pass accuracy and pass share in every league. These are descriptive gaps, not a causal home effect.
+
+
+::: {.notes}
+**Speaker: Rebecca**
+
+- Leagues score about the same (1.34 to 1.40), but Italy takes the most shots and is among the lowest-scoring, so volume isn't effectiveness
+- Home teams are ahead on goals, shots, pass accuracy and pass share in every league; the gap ranges from 0.23 goals (Italy) to 0.41 (Germany)
+- Descriptive only; this is why home status is a predictor
+:::
+
+## Shooting beats circulation
+
+:::: {.columns}
+::: {.column width="50%"}
+![Pass share vs. goals (ρ = 0.142)](figures/pass_share_goals.png)
+:::
+::: {.column width="50%"}
+![Tagged shots on target vs. goals (ρ = 0.595)](figures/on_target_goals.png)
+:::
+::::
+
+Spearman ρ with goals: on target **0.595**, shots 0.343, pass accuracy 0.209, pass share 0.142. Passes attempted and accurate passes correlate at 0.994.
+
+
+::: {.notes}
+**Speaker: Rebecca**
+
+- Pass share barely moves with goals (ρ = 0.14); tagged shots on target correlate much more strongly (ρ = 0.60)
+- Caveat: on-target tags generally include goals, so part of that is built in
+- Passing counts are almost duplicates of each other (0.994), which leads into the multicollinearity work
+- Hand off to Aali for modeling
+:::
 
 # Modeling
 
-## Candidate models
 
-| Family | Variants |
-|---|---|
-| OLS | goals, log(goals + 1); with/without opponent stats |
-| Poisson | with/without opponent stats |
-| Quasi-Poisson | same mean model, rescaled SEs |
-| Contextual | league, team effects, goals conceded |
-
-<!-- TODO: replace with the final candidate list from Modeling_Full_Final.qmd -->
-
-## Predictor selection
-
-- Dropped `passes_per_shot` (collinear with `shots_per_100_passes`)
-- Reduced models screened on VIF, AIC/BIC, CV deviance
-
-<!-- TODO: summarize PredictorSelection.qmd: final predictor set + max VIF -->
-
-## Comparison
-
-```{r model-comparison}
-#| eval: false
-# Enable once `modeling` is merged: reads its exported results.
-read_csv("modeling_results/final_candidate_comparison.csv",
-         show_col_types = FALSE) |>
-  select(Model, AIC, BIC, Deviance_Explained, Max_VIF,
-         CV_RMSE, CV_MAE, CV_Poisson_Deviance) |>
-  arrange(CV_RMSE) |>
-  kable(digits = 3)
-```
-
-::: {.callout-important}
-**Placeholder:** comparison table (CV RMSE / MAE / Poisson deviance).
+::: {.notes}
+**Speaker: Aali**, processing and modeling
 :::
 
-## Why not the lowest-RMSE model?
+## Design
 
-- The OLS variants have similar RMSE but put some predictions **below zero goals**
-- Poisson-family predictions are non-negative and right-skewed, like the outcome
-- Dispersion check: **[value]**. Under-dispersed, so quasi-Poisson *shrinks* the SEs; we report the more conservative Poisson SEs
+- **Split:** 2,920 train / 730 test, grouped by `match_id`; grouped 5-fold CV, so a match never sits on both sides
+- **Preprocessing:** shift → Box-Cox → center/scale, fit on training folds only
+- **Families:** OLS, OLS on log(goals + 1), Poisson, quasi-Poisson
+- **Selection:** CV RMSE primary; MAE, R², Poisson deviance, VIF, non-negative predictions, simplicity
+- **Inference:** match-clustered SEs, results as incidence-rate ratios (IRRs)
 
-<!-- TODO: fill dispersion + % negative predictions from final modeling run -->
+::: {.callout-note}
+Coefficients are per **1 SD of the transformed predictor**, not per shot or per pass.
+:::
+
+
+::: {.notes}
+**Speaker: Aali**
+
+- Split and CV both grouped by match, so the two teams in a match never land on opposite sides
+- Box-Cox and scaling fit only on training folds to avoid leakage
+- Four model families; RMSE is the main metric, backed by MAE, R², deviance, VIF and whether predictions stay non-negative
+- Coefficients are per standard deviation of the transformed predictor, not per shot
+:::
+
+## Cutting multicollinearity
+
+:::: {.columns}
+::: {.column width="45%"}
+| Model | Preds | Max VIF | CV RMSE |
+|---|---|---|---|
+| Reference | 10 | 18,492.6 | 0.979 |
+| Reduced 1 | 9 | 73.5 | 0.981 |
+| Reduced 2 | 8 | 32.0 | 0.981 |
+| Reduced 4A | 6 | 2.07 | 0.988 |
+| **Reduced 4D** | **6** | **2.61** | **0.986** |
+
+Dropped 4 predictors for **+0.7% RMSE**
+:::
+::: {.column width="55%"}
+![](figures/vif_opponent.png)
+:::
+::::
+
+
+::: {.notes}
+**Speaker: Aali**
+
+- Ten-predictor reference model has a max VIF of 18,493; removing opponent stats alone took pass share's VIF from about 416 to 6
+- Dropping accurate passes, then attempted passes, then sorting out the overlapping shooting stats got max VIF under 3
+- Cost: CV RMSE rose from 0.979 to 0.986, about 0.7%
+:::
+
+## Shooting does the work (RQ1, RQ3)
+
+:::: {.columns}
+::: {.column width="55%"}
+![](figures/rmse_improvement.png)
+:::
+::: {.column width="45%"}
+| Model | CV RMSE | CV R² |
+|---|---|---|
+| Passing baseline | 1.209 | 0.091 |
+| + Total shots | 1.175 | 0.141 |
+| + Shots & on target | **0.986** | **0.396** |
+| Engineered shooting | 0.988 | 0.393 |
+:::
+::::
+
+- Shot **volume** alone adds only 2.8%; adding accuracy gives **18.5%**
+- Engineered measures match the traditional ones but don't beat them, so we kept the simpler stats
+
+
+::: {.notes}
+**Speaker: Aali**
+
+- Passing-only baseline: CV RMSE 1.209
+- Adding total shots helps only 2.8%; adding tagged shots on target too gives 18.5%
+- Engineered shooting measures do just as well (0.988) but no better, so we kept the simpler traditional stats
+:::
+
+## Context and model family (RQ4)
+
+**Context:** adding league didn't help (CV RMSE 0.986 → 0.987); dropping goals conceded kept 0.986 and lowered BIC (7643 → 7638). Both were removed.
+
+| Model (5 predictors) | CV RMSE | CV MAE | CV R² | Negative preds |
+|---|---|---|---|---|
+| **Poisson** | **0.986** | 0.773 | **0.395** | **0%** |
+| Quasi-Poisson | 0.986 | 0.773 | 0.395 | 0% |
+| OLS | 0.999 | 0.781 | 0.380 | 4.5% |
+| Log-linear | 1.003 | 0.770 | 0.374 | 2.2% |
+
+Small accuracy gaps, but only the count models never predict negative goals. Poisson = quasi-Poisson predictions, so we kept **Poisson with match-clustered SEs**.
+
+
+::: {.notes}
+**Speaker: Aali**
+
+- League and goals conceded added nothing; dropping goals conceded lowered BIC, so both came out
+- On the final five predictors, Poisson and quasi-Poisson tie at 0.986 and never predict negative goals; OLS predicts negative goals 4.5% of the time
+- Kept Poisson with match-clustered standard errors
+- Hand off to Michael for results
+:::
 
 # Results
 
-## Selected model
 
-**[Model name]**: Poisson, predictors **[...]**
-
-<!-- TODO: coefficient table as incidence-rate ratios (exp(beta)) with
-     cluster-robust CIs, exported from the modeling doc -->
-
-::: {.callout-important}
-**Placeholder:** IRR table with cluster-robust 95% CIs.
+::: {.notes}
+**Speaker: Michael**, results and interpretation
 :::
 
-## What drives goals
+## Final model
 
-- **Shots / accuracy:** [effect as % change in expected goals per SD]
-- **Pass share:** [effect, conditional on shots]
-- **Home:** [effect]
-- **League / team context:** [does it add anything over the reduced model?]
+Poisson; predictors: home, total shots, tagged shots on target, pass share, pass accuracy. Max VIF **2.615**
+
+| Predictor | IRR | 95% CI | p | Effect per 1 SD |
+|---|---|---|---|---|
+| Tagged shots on target | **1.989** | 1.914–2.066 | <0.001 | **+98.9%** |
+| Home | 1.125 | 1.065–1.188 | <0.001 | +12.5% |
+| Pass accuracy | 1.105 | 1.063–1.149 | <0.001 | +10.5% |
+| Pass share | 0.943 | 0.906–0.981 | 0.004 | −5.7% |
+| Total shots | 0.828 | 0.793–0.865 | <0.001 | −17.2% |
+
+All five significant with match-clustered SEs.
+
+
+::: {.notes}
+**Speaker: Michael**
+
+- Five predictors, max VIF 2.6, all significant with match-clustered standard errors
+- Read IRRs as the multiplier on expected goals for a one-SD increase, holding the others fixed
+- Tagged shots on target nearly doubles expected goals; total shots and pass share are below 1
+:::
+
+## What it means
+
+- **Shoot better, not more:** at a fixed number of accurate shots, extra shots point to lower-quality attempts
+- **Pass share is *negative* once the other stats are controlled (RQ2):** more ball circulation doesn't mean more goals
+- **Pass accuracy is positive:** completing passes matters more than having more of them
+- **Home:** +12.5% expected goals at equal passing and shooting stats
+
+::: {.callout-warning}
+On-target tags include goals, so part of the on-target effect happens by construction.
+:::
+
+
+::: {.notes}
+**Speaker: Michael**
+
+- Holding accurate shots fixed, more total shots means more low-quality attempts
+- RQ2: pass share stays significant but negative (−5.7%, p = 0.004); circulating the ball doesn't by itself produce goals
+- Pass accuracy is positive; home teams score 12.5% more at equal stats
+- Repeat the caveat that on-target tags include goals
+:::
 
 ## Held-out performance
 
-<!-- TODO: test-set metrics + predicted vs. actual from
-     modeling_results/test_predictions.csv -->
+:::: {.columns}
+::: {.column width="45%"}
+| | RMSE | MAE | R² | Poisson dev. |
+|---|---|---|---|---|
+| Grouped CV | 0.986 | 0.773 | 0.395 | 0.859 |
+| Test | **0.955** | **0.739** | **0.411** | 0.789 |
 
-::: {.callout-important}
-**Placeholder:** test RMSE/MAE and a predicted-vs-actual plot.
+- Predictions are off by ≈ 0.74 goals on average
+- The test set was looked at during model development, so this is a check, not a fully independent validation
+:::
+::: {.column width="55%"}
+![Observed vs. expected goal counts (test)](figures/observed_vs_expected.png)
+:::
+::::
+
+Under-dispersion: the model predicts too many 0s (33% vs. 28% observed) and too few 1s and 2s. It's good for **expected** goals, weaker for exact goal **probabilities**.
+
+
+::: {.notes}
+**Speaker: Michael**
+
+- Test results are slightly better than CV: RMSE 0.955, MAE 0.74 goals, R² 0.41
+- The test set was looked at during development, so treat this as a check, not independent validation
+- Underdispersion shows here: too many predicted zeros, too few ones and twos; good for expected goals, weaker for exact goal probabilities
+- Hand back to Kevin to wrap up
 :::
 
 # Wrap-up
 
+
+::: {.notes}
+**Speaker: Kevin**, conclusion
+:::
+
+## Answers
+
+| | Finding |
+|---|---|
+| **RQ1** | Shooting effectiveness is most informative: −18.5% RMSE vs. passing baseline |
+| **RQ2** | Pass share stays significant but **negative** (−5.7%, p = 0.004) |
+| **RQ3** | Engineered features ≈ traditional (0.988 vs. 0.986), no real gain |
+| **RQ4** | Poisson / quasi-Poisson best (0.986) and never negative |
+
+**Takeaway for analysts:** report pass share alongside accurate shots. A simpler five-stat model loses almost nothing in accuracy.
+
+
+::: {.notes}
+**Speaker: Kevin**
+
+- One line per research question
+- Business takeaway: report pass share alongside accurate shots; a simple five-stat model loses almost nothing in accuracy and is easier to explain to coaches
+:::
+
 ## Limitations
 
-- One season; no player, lineup, or shot-location data (no xG)
-- Pass share ≠ possession; tagged shots ≠ official on-target
-- Within-match stats are partly outcomes of the score state (a team that's leading changes how it plays), so the coefficients are associations, not causal effects
+- One season, five leagues; same-match stats, so this isn't pre-match forecasting
+- Pass share ≠ possession; on-target tags include goals; no xG, shot location, score state or player quality
+- Associations, not causes; clubs' repeated appearances across matches aren't modeled
+- Under-dispersion limits goal-count probabilities; two zero-shot rows excluded
+
+
+::: {.notes}
+**Speaker: Kevin**
+
+- One season, same-match stats, so this is post-match explanation, not forecasting
+- The proxies, the missing context (xG, score state, player quality), and associations rather than causes
+:::
 
 ## Next steps
 
-- Add shot quality (xG, location) and team strength (Elo, prior season)
-- Multiple seasons to test stability
-- Joint home/away model (bivariate Poisson) instead of clustered rows
+- Multiple seasons, evaluated on an unseen season
+- Shot quality (xG, location) and score state at each event
+- Multilevel models for club effects; pass share × league interactions
+- Conway–Maxwell–Poisson to handle under-dispersion
+- Report effects in original units (per shot, per percentage point)
+
+
+::: {.notes}
+**Speaker: Kevin**
+
+- More seasons with an unseen-season test, shot quality data, multilevel club effects, and Conway–Maxwell–Poisson for underdispersion
+:::
 
 ## Questions {.center}
 
-Code and data: `final/` in the team repo
+Code and data: [github.com/kevinhav/d621](https://github.com/kevinhav/d621), `final/`
+
+::: {.notes}
+**Speaker: Kevin**
+
+- Take questions; teammates field questions about their own sections
+:::
+

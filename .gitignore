@@ -12,7 +12,7 @@
 .quarto/
 *_files/
 *_cache/
-*.html
+
 
 # Rendered output (share these directly, not through git, unless you want
 # them versioned -- uncomment to track PDFs instead)
