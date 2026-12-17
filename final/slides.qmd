@@ -354,7 +354,7 @@ On-target tags include goals, so part of the on-target effect happens by constru
 ## Held-out performance
 
 :::: {.columns}
-::: {.column width="45%"}
+::: {.column width="55%"}
 | | RMSE | MAE | R² | Poisson dev. |
 |---|---|---|---|---|
 | Grouped CV | 0.986 | 0.773 | 0.395 | 0.859 |
@@ -363,7 +363,7 @@ On-target tags include goals, so part of the on-target effect happens by constru
 - Predictions are off by ≈ 0.74 goals on average
 - The test set was looked at during model development, so this is a check, not a fully independent validation
 :::
-::: {.column width="55%"}
+::: {.column width="45%"}
 ![Observed vs. expected goal counts (test)](figures/observed_vs_expected.png)
 :::
 ::::
@@ -436,13 +436,8 @@ Under-dispersion: the model predicts too many 0s (33% vs. 28% observed) and too 
 - More seasons with an unseen-season test, shot quality data, multilevel club effects, and Conway–Maxwell–Poisson for underdispersion
 :::
 
-## Questions {.center}
+## Thank you {.center}
 
-Code and data: [github.com/kevinhav/d621](https://github.com/kevinhav/d621), `final/`
+Code and data: [github.com/kevinhav/d621](https://github.com/kevinhav/d621)
 
-::: {.notes}
-**Speaker: Kevin**
-
-- Take questions; teammates field questions about their own sections
-:::
 
