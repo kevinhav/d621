@@ -95,11 +95,11 @@ Every predictor is recorded *during* the match, so this explains a match after i
 | Pass share | Share of the two teams' recorded passes, not time in possession |
 | Tagged shots on target | Wyscout accuracy tag; generally includes goals |
 
-**Engineered:** shots per 100 passes, shot accuracy, passes per shot (dropped as redundant), opponent shots / passes / pass accuracy
+**Engineered:** shots per 100 passes, shot accuracy,  opponent shots / passes / pass accuracy
 
 
 ::: {.notes}
-**Speaker: Aali**, data processing
+**Speaker: Kevin**, data processing
 
 - Wyscout event data rolled up to one row per team per match; goals taken from official results, not event records
 - Checks: no missing values or duplicates, two rows per match, team names fixed, shot audit found four goals without an accuracy tag
@@ -107,6 +107,22 @@ Every predictor is recorded *during* the match, so this explains a match after i
 - Engineered efficiency and opponent features; passes per shot dropped as a duplicate of shots per 100 passes
 - Hand off to Rebecca for exploration
 :::
+
+## Definitions
+
+- Tagged Shots: Shots on goal not stopped by goaltender
+- Ball possession: THe time in a match when a team had control
+- Goals: Successful shots
+- Leagues: Groups of teams, we consider top per country
+- Home: A team playing at its home stadium
+
+
+::: {.notes}
+**Speaker: Kevin**, data processing
+
+
+:::
+
 
 # Exploration
 
@@ -418,7 +434,9 @@ Under-dispersion: the model predicts too many 0s (33% vs. 28% observed) and too 
 **Speaker: Kevin**
 
 - One season, same-match stats, so this is post-match explanation, not forecasting
+- This doesn't allow you to predict expected goals of a match in advance, but serves as a retrospective of the match itself 
 - The proxies, the missing context (xG, score state, player quality), and associations rather than causes
+- Due to the under-dispersion, we cannot quote exact probabilities, but rather indicative highly correlated features.
 :::
 
 ## Next steps
