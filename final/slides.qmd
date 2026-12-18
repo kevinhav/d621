@@ -111,7 +111,7 @@ Every predictor is recorded *during* the match, so this explains a match after i
 ## Definitions
 
 - Tagged Shots: Shots on goal not stopped by goaltender
-- Ball possession: THe time in a match when a team had control
+- Ball possession: The time in a match when a team had control
 - Goals: Successful shots
 - Leagues: Groups of teams, we consider top per country
 - Home: A team playing at its home stadium
